@@ -14,7 +14,12 @@ use super::{
 };
 use super::HistoryResponse;
 use crate::config::ConfigManager;
-use crate::runtime::{SftpClient, SshRuntime};
+use crate::runtime::{
+    RemoteKillVerdict, SftpClient, SshRuntime, exec_capture, local_process_cmdline_contains,
+    parse_remote_kill_output, pid_file_stem, remote_kill_script, remote_pid_file,
+    terminate_local_pid_and_wait,
+};
+use crate::runtime::SharedSshHandle;
 use crate::agents::types::*;
 use crate::db::{SessionRecord, SessionStore, ApprovalStore, DecisionRecord, slugify, sanitize_segment};
 use crate::events::EventBus;
@@ -81,25 +86,6 @@ fn should_update_prompt_tail(message: &str) -> bool {
     !message.trim_start().starts_with("/millet-msg")
 }
 
-/// Verify the pid's command line mentions `needle`. Guards SIGKILL-by-recorded-pid
-/// against pid reuse: `is_process_alive` trusts claude's pidfile, which can outlive
-/// its process and attach to an unrelated recycled pid.
-/// If `ps` itself can't run (minimal containers), returns true — reclaim proceeds
-/// with the same trust level as before rather than silently disabling it.
-fn local_process_cmdline_contains(pid: u32, needle: &str) -> bool {
-    match std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-    {
-        // Fail closed: an unusable ps probe must never read as a match — the
-        // caller responds to a match by killing the pid.
-        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
-            .to_lowercase()
-            .contains(needle),
-        _ => false,
-    }
-}
-
 /// Capture a process's start time (`ps -o lstart=`). Recorded at spawn; at
 /// reclaim the recorded and current stamps must be equal — a reused PID cannot
 /// reproduce the spawn-time stamp, so a foreign process is never killed.
@@ -121,7 +107,7 @@ fn local_process_start_time(pid: u32) -> Option<String> {
 /// record's adapter id (records predating multi-agent support default to
 /// claude).
 fn local_reclaim_target_matches(record: &SessionRecord, pid: u32) -> bool {
-    let needle = if record.agent_id.is_empty() { "claude" } else { record.agent_id.as_str() };
+    let needle = if is_claude_agent(&record.agent_id) { "claude" } else { record.agent_id.as_str() };
     if !local_process_cmdline_contains(pid, needle) {
         return false;
     }
@@ -131,27 +117,132 @@ fn local_reclaim_target_matches(record: &SessionRecord, pid: u32) -> bool {
     }
 }
 
-/// SIGKILL a local pid and poll until it is gone. Returns true when the process
-/// exited (or was never there) within `timeout`.
-async fn kill_local_pid_and_wait(pid: u32, timeout: std::time::Duration) -> bool {
-    let pid = nix::unistd::Pid::from_raw(pid as i32);
-    if nix::sys::signal::kill(pid, None).is_err() {
-        return true;
-    }
-    // 进程组优先（本地 spawn 均为组长）：npm shim 类 CLI（codex 等）会派生
-    // 孙进程，只杀直接 pid 会留孤儿。组不存在时回退直接杀。
-    let group = nix::unistd::Pid::from_raw(-(pid.as_raw() as i32));
-    if nix::sys::signal::kill(group, nix::sys::signal::Signal::SIGKILL).is_err() {
-        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-    }
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        if nix::sys::signal::kill(pid, None).is_err() {
-            return true;
+/// 优雅关闭时等待异步收尾（smartcode 的 2s 优雅窗口 + 硬杀落地）的上限；
+/// 需小于 launchd ExitTimeOut / systemd TimeoutStopSec 留给整个进程的预算。
+const SHUTDOWN_ALIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 关闭时需要回收的会话：状态仍是活动态，或 adapter 报告进程仍活着。
+/// 已标 Stopped 但进程没停下来的会话也必须回收——否则它们会撑过服务重启。
+fn is_shutdown_target(status: SessionStatus, process_alive: bool) -> bool {
+    process_alive
+        || matches!(
+            status,
+            SessionStatus::Starting
+                | SessionStatus::Running
+                | SessionStatus::WaitingApproval
+                | SessionStatus::Restarting
+        )
+}
+
+/// 多 agent 支持之前落库的记录 agent_id 为空，一律视为 claude。
+fn is_claude_agent(agent_id: &str) -> bool {
+    agent_id.is_empty() || agent_id == "claude"
+}
+
+/// 回收残留进程时给 agent 的退出宽限（TERM → KILL）。
+const RECLAIM_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+/// 启动回收时单台远程主机的建连上限。
+const RECLAIM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// 启动回收处理全部远程主机的总预算；超时的记录保留 running，下次启动再试。
+const STARTUP_RECLAIM_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 单条残留记录的回收结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReclaimOutcome {
+    /// 已结束进程（或按 uuid 模式匹配兜底）
+    Killed(String),
+    /// 进程本来就不在了
+    AlreadyGone(String),
+    /// 没有可回收的目标：pid 被别的进程复用、没有 pid 文件也没有 uuid 可兜底……
+    Skipped(String),
+    /// 无法确认进程状态：主机不可达、脚本结果不可读。记录保留 running 以便下次再试。
+    Failed(String),
+}
+
+/// 回收后是否应把记录落库为 stopped。只有 `Failed` 保留 running——那是"下次启动
+/// 再试"的标记；其余结果都说明这个会话的进程已经不存在。
+fn should_mark_stopped(outcome: &ReclaimOutcome) -> bool {
+    !matches!(outcome, ReclaimOutcome::Failed(_))
+}
+
+/// 持久化状态仍为活动态的记录——上一实例没能正常收尾的会话。
+fn is_stale_record_status(status: &str) -> bool {
+    status == "running" || status == "waiting_approval"
+}
+
+/// 把残留记录按 keyword 分成本地 / 远程两组。远程记录的 pid 是 channel id，
+/// 不是 OS pid，不能走本地 pid 探测。
+fn group_records_by_host(
+    records: Vec<(String, SessionRecord)>,
+    remote_keywords: &std::collections::HashSet<String>,
+) -> (
+    Vec<(String, SessionRecord)>,
+    std::collections::HashMap<String, Vec<(String, SessionRecord)>>,
+) {
+    let mut local = Vec::new();
+    let mut remote: std::collections::HashMap<String, Vec<(String, SessionRecord)>> =
+        std::collections::HashMap::new();
+    for (key, record) in records {
+        if remote_keywords.contains(&record.keyword) {
+            remote.entry(record.keyword.clone()).or_default().push((key, record));
+        } else {
+            local.push((key, record));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    nix::sys::signal::kill(pid, None).is_err()
+    (local, remote)
+}
+
+/// 升级前的远程会话没有 pid 文件；只有 claude 的命令行带会话 uuid，可按模式兜底。
+/// 锁文件先删再 pkill：`pkill -f` 会连带匹配到运行本命令的 shell（命令行里含
+/// uuid），自己先被 TERM，后面的语句不会执行。
+fn legacy_claude_reclaim_command(claude_session_id: &str) -> String {
+    let uuid = crate::runtime::ssh::shell_escape(claude_session_id);
+    format!(
+        "rm -f ~/.claude/sessions/{uuid}/lock 2>/dev/null; pkill -f -- {uuid} 2>/dev/null; true"
+    )
+}
+
+/// 内存里的会话状态仍处于活动态（进程该在跑，或正在拉起 / 重启）。
+fn is_active_session_status(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Starting
+            | SessionStatus::Running
+            | SessionStatus::WaitingApproval
+            | SessionStatus::Restarting
+    )
+}
+
+/// claude 进程确认退出后清理它的残留文件：`~/.claude/sessions/<pid>.json`
+/// （pid 被别的进程复用时会把死会话误判成活）与会话锁（残留会让下次 --resume 被拒）。
+fn cleanup_local_claude_files(pid: u32, claude_session_id: Option<&str>) {
+    let sessions_dir = dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".claude")
+        .join("sessions");
+    let _ = std::fs::remove_file(sessions_dir.join(format!("{pid}.json")));
+    if let Some(uuid) = claude_session_id {
+        crate::agents::ClaudeAdapter::remove_claude_session_lock(uuid);
+    }
+}
+
+#[derive(Default)]
+struct ReclaimStats {
+    killed: usize,
+    already_gone: usize,
+    skipped: usize,
+    failed: usize,
+}
+
+impl ReclaimStats {
+    fn add(&mut self, outcome: &ReclaimOutcome) {
+        match outcome {
+            ReclaimOutcome::Killed(_) => self.killed += 1,
+            ReclaimOutcome::AlreadyGone(_) => self.already_gone += 1,
+            ReclaimOutcome::Skipped(_) => self.skipped += 1,
+            ReclaimOutcome::Failed(_) => self.failed += 1,
+        }
+    }
 }
 
 impl SessionManager {
@@ -166,6 +257,30 @@ impl SessionManager {
             .filter(|(_, (_, _, remote_mode, _, _))| remote_mode == "ssh")
             .map(|(keyword, _)| keyword)
             .collect()
+    }
+
+    /// 按 discovery path keyword 构造远程连接上下文。回收残留进程不应该依赖项目
+    /// 仍然存在：项目被删了，上一实例留在那台主机上的 agent 也不能永远跑着。
+    fn remote_context_for_keyword(&self, keyword: &str) -> Option<crate::agents::RuntimeContext> {
+        let (_, (_, hostname, remote_mode, ssh_config_path, _)) = self
+            .config
+            .resolve_project_discovery_paths()
+            .into_iter()
+            .find(|(k, _)| k == keyword)?;
+        if remote_mode != "ssh" || hostname.is_empty() {
+            return None;
+        }
+        Some(crate::agents::RuntimeContext {
+            hostname,
+            remote_mode,
+            binary_path: String::new(),
+            ssh_config_path,
+            ssh_passphrase: self.config.config().ssh.passphrase.clone(),
+            ssh_password: None,
+            gitea_env: Vec::new(),
+            session_tag: String::new(),
+            agent_tag: String::new(),
+        })
     }
 
     /// Check whether a Claude process is alive.
@@ -351,7 +466,17 @@ impl SessionManager {
             ssh_passphrase,
             ssh_password: None, // TODO: support from config
             gitea_env,
+            session_tag: String::new(),
+            agent_tag: agent_id.to_string(),
         }
+    }
+
+    /// 带会话身份的 RuntimeContext：远程 spawn 据此在远端写
+    /// `~/.milletcode/run/<stem>.pid` 并 `exec` 启动，stop/回收凭它整组结束进程。
+    fn session_runtime_context(&self, project_path: Option<&ProjectPath>, agent_id: &str, session_key: &str) -> crate::agents::RuntimeContext {
+        let mut ctx = self.build_runtime_context(project_path, agent_id);
+        ctx.session_tag = pid_file_stem(session_key);
+        ctx
     }
 
     /// Resolve a project's ProjectPath from a stored session's project_id.
@@ -423,9 +548,6 @@ impl SessionManager {
         let keyword = project.keyword.clone();
         let project_id = project.id.clone();
 
-        // Build RuntimeContext
-        let runtime_ctx = self.build_runtime_context(project_path.as_ref(), &agent_id);
-
         // Composite key: "keyword/project/agent-id/session-name"
         let composite_key = SessionStore::make_key(
             &keyword,
@@ -436,6 +558,9 @@ impl SessionManager {
 
         // SessionId wraps composite key
         let session_id = SessionId::new(composite_key.clone());
+
+        // Build RuntimeContext（带会话身份：远程 pid 文件）
+        let runtime_ctx = self.session_runtime_context(project_path.as_ref(), &agent_id, &composite_key);
 
         // Generate UUID for Claude CLI
         let claude_session_id = uuid::Uuid::new_v4().to_string();
@@ -1071,6 +1196,66 @@ impl SessionManager {
         Ok(claude_session_id)
     }
 
+    /// 优雅关闭：整组回收所有仍在跑的 agent 进程，返回后调用方退出进程。
+    ///
+    /// 第一轮对全部目标 `stop_session(force=false)`：claude 走 TERM → 等待 → KILL
+    /// 并同步等到退出；smartcode 发 shutdown 消息后 2s 才硬杀，期间 `has_process`
+    /// 仍为 true。随后最多再等 `SHUTDOWN_ALIVE_WAIT` 让这些异步收尾落地，仍判活的
+    /// 强制结束。预算需小于 launchd `ExitTimeOut` / systemd `TimeoutStopSec`。
+    pub async fn shutdown_cleanup(&self) {
+        let targets = self.shutdown_targets();
+        if targets.is_empty() {
+            tracing::info!("Shutdown: no agent processes to stop");
+            return;
+        }
+        tracing::warn!(sessions = targets.len(), "Shutdown: stopping agent process groups");
+        let results = futures::future::join_all(targets.iter().map(|id| self.stop_session(id, false))).await;
+        for (id, result) in targets.iter().zip(results) {
+            if let Err(e) = result {
+                tracing::warn!(session = %id, error = %e, "Shutdown: graceful stop failed");
+            }
+        }
+
+        let deadline = std::time::Instant::now() + SHUTDOWN_ALIVE_WAIT;
+        let mut alive = self.still_alive(&targets);
+        while !alive.is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            alive = self.still_alive(&targets);
+        }
+        if !alive.is_empty() {
+            tracing::warn!(sessions = alive.len(), "Shutdown: processes still alive after grace, force killing");
+            futures::future::join_all(alive.iter().map(|id| self.stop_session(id, true))).await;
+        }
+        tracing::info!("Shutdown: agent processes cleaned up");
+    }
+
+    fn shutdown_targets(&self) -> Vec<SessionId> {
+        self.sessions
+            .iter()
+            .filter(|entry| {
+                let info = entry.value();
+                let process_alive = self
+                    .registry
+                    .get(&info.agent_id)
+                    .map(|adapter| adapter.has_process(entry.key()))
+                    .unwrap_or(false);
+                is_shutdown_target(info.status.clone(), process_alive)
+            })
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    fn still_alive(&self, targets: &[SessionId]) -> Vec<SessionId> {
+        targets.iter().filter(|id| self.process_alive(id)).cloned().collect()
+    }
+
+    fn process_alive(&self, session_id: &SessionId) -> bool {
+        self.sessions
+            .get(session_id)
+            .and_then(|info| self.registry.get(&info.agent_id).map(|a| a.has_process(session_id)))
+            .unwrap_or(false)
+    }
+
     /// List all active sessions (in-memory only, no output)
     pub fn list_sessions(&self) -> Vec<SessionInfo> {
         self.sessions.iter().map(|e| e.value().clone()).collect()
@@ -1607,58 +1792,300 @@ impl SessionManager {
         Ok(())
     }
 
+    /// 启动后后台回收上一实例遗留的 agent 进程，不阻塞服务启动。
+    ///
+    /// `restore_sessions` 只把 running/waiting_approval 记录放回内存（状态
+    /// Stopped），既不杀进程也不落库——崩溃 / `kill -9` 后旧 agent 就此泄漏，
+    /// UI 显示"已停止"而进程还在。这里把这些记录按主机分组：本地记录先做，
+    /// 远程每个 keyword 建一次连接、各主机并发；回收成功的记录落库 stopped，
+    /// 连不上的主机保留 running 作为下次启动再试的标记。
+    pub fn spawn_startup_reclaim(self: &std::sync::Arc<Self>) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let remote_keywords = mgr.remote_keywords();
+            let Ok(entries) = mgr.store.list() else {
+                return;
+            };
+            let stale: Vec<(String, SessionRecord)> = entries
+                .into_iter()
+                .filter(|(_, record)| is_stale_record_status(&record.status))
+                .collect();
+            if stale.is_empty() {
+                return;
+            }
+            let (local, remote) = group_records_by_host(stale, &remote_keywords);
+            let remote_total: usize = remote.values().map(Vec::len).sum();
+            tracing::warn!(
+                total = local.len() + remote_total,
+                local = local.len(),
+                remote = remote_total,
+                hosts = remote.len(),
+                "Startup reclaim: sessions left active by the previous instance"
+            );
+
+            let mut stats = ReclaimStats::default();
+            let outcomes = futures::future::join_all(
+                local.iter().map(|(key, record)| mgr.reclaim_stale_record(key, record, None)),
+            )
+            .await;
+            outcomes.iter().for_each(|outcome| stats.add(outcome));
+
+            let hosts: Vec<(String, Vec<(String, SessionRecord)>)> = remote.into_iter().collect();
+            let remote_done = tokio::time::timeout(STARTUP_RECLAIM_BUDGET, async {
+                futures::future::join_all(
+                    hosts
+                        .into_iter()
+                        .map(|(keyword, records)| mgr.reclaim_remote_host(keyword, records)),
+                )
+                .await
+            })
+            .await;
+            match remote_done {
+                Ok(results) => results.iter().flatten().for_each(|outcome| stats.add(outcome)),
+                Err(_) => tracing::warn!(
+                    budget_secs = STARTUP_RECLAIM_BUDGET.as_secs(),
+                    "Startup reclaim: remote hosts exceeded budget; leftovers keep running status for next start"
+                ),
+            }
+            tracing::warn!(
+                killed = stats.killed,
+                already_gone = stats.already_gone,
+                skipped = stats.skipped,
+                failed = stats.failed,
+                "Startup reclaim finished"
+            );
+        });
+    }
+
+    /// 一台远程主机的残留记录：一次连接，主机内并发处理。连不上只记 warn，
+    /// 该主机全部记录保留 running。
+    async fn reclaim_remote_host(
+        &self,
+        keyword: String,
+        records: Vec<(String, SessionRecord)>,
+    ) -> Vec<ReclaimOutcome> {
+        let all_failed = |reason: &str| {
+            records
+                .iter()
+                .map(|_| ReclaimOutcome::Failed(reason.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let Some(ctx) = self.remote_context_for_keyword(&keyword) else {
+            tracing::warn!(
+                keyword,
+                sessions = records.len(),
+                "Startup reclaim: no ssh discovery path for keyword; records keep running status"
+            );
+            return all_failed("discovery path not found");
+        };
+        let handle = match tokio::time::timeout(RECLAIM_CONNECT_TIMEOUT, SshRuntime::connect(&ctx)).await {
+            Ok(Ok(rt)) => rt.shared_handle(),
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    keyword,
+                    sessions = records.len(),
+                    error = %e,
+                    "Startup reclaim: SSH connect failed; records keep running status"
+                );
+                return all_failed("ssh connect failed");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    keyword,
+                    sessions = records.len(),
+                    timeout_secs = RECLAIM_CONNECT_TIMEOUT.as_secs(),
+                    "Startup reclaim: SSH connect timed out; records keep running status"
+                );
+                return all_failed("ssh connect timed out");
+            }
+        };
+        futures::future::join_all(
+            records
+                .iter()
+                .map(|(key, record)| self.reclaim_stale_record(key, record, Some(&handle))),
+        )
+        .await
+    }
+
+    /// 回收一条残留记录并按结果落库。本实例已经接管（进程在跑）的会话跳过——
+    /// 启动回收是后台任务，用户可能已经点了"恢复"。
+    async fn reclaim_stale_record(
+        &self,
+        key: &str,
+        record: &SessionRecord,
+        handle: Option<&SharedSshHandle>,
+    ) -> ReclaimOutcome {
+        if self.process_alive(&SessionId(key.to_string())) {
+            return ReclaimOutcome::Skipped("already managed by this instance".to_string());
+        }
+        let outcome = self.reclaim_record(key, record, handle).await;
+        match &outcome {
+            ReclaimOutcome::Failed(detail) => tracing::warn!(
+                session = key,
+                agent = %record.agent_id,
+                detail,
+                "Startup reclaim failed; record keeps running status for next start"
+            ),
+            outcome => tracing::info!(
+                session = key,
+                agent = %record.agent_id,
+                outcome = ?outcome,
+                "Startup reclaim"
+            ),
+        }
+        if should_mark_stopped(&outcome) {
+            self.mark_record_stopped(key, record);
+        }
+        outcome
+    }
+
+    /// 把残留记录落库为 stopped。只在记录仍是回收时那一份时写：用户此刻点了
+    /// "恢复"，新会话的 running 记录不能被改成 stopped。
+    fn mark_record_stopped(&self, key: &str, snapshot: &SessionRecord) {
+        let sid = SessionId(key.to_string());
+        if let Some(info) = self.sessions.get(&sid) {
+            if is_active_session_status(&info.status) {
+                return;
+            }
+        }
+        match self.store.get(key) {
+            Ok(Some(mut record)) => {
+                if !is_stale_record_status(&record.status)
+                    || record.pid != snapshot.pid
+                    || record.update_time != snapshot.update_time
+                {
+                    return;
+                }
+                record.status = "stopped".to_string();
+                record.update_time = SessionRecord::now_millis();
+                if let Err(e) = self.store.put(key, &record) {
+                    tracing::warn!(session = key, error = %e, "Startup reclaim: failed to persist stopped status");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(session = key, error = %e, "Startup reclaim: store read failed"),
+        }
+    }
+
+    /// 回收上一实例遗留的 agent 进程。`handle` 为 Some 即远程（调用方负责建连，
+    /// 同一主机的记录共用一条连接）。
+    ///
+    /// 本地：记录 pid 经启动时间戳 + cmdline 守卫后 TERM 进程组 → KILL；不再依赖
+    /// claude 私有的 `~/.claude/sessions/<pid>.json`（codex/smartcode 从不写它，
+    /// 否则非 claude 会话永远跳过回收）。
+    /// 远程：凭 pid 文件整组回收（`remote_kill_script`）；升级前的会话没有 pid
+    /// 文件，claude 还能按命令行里的 uuid 兜底，其他 agent 无从定位，只能跳过。
+    async fn reclaim_record(
+        &self,
+        key: &str,
+        record: &SessionRecord,
+        handle: Option<&SharedSshHandle>,
+    ) -> ReclaimOutcome {
+        let claude_uuid = if is_claude_agent(&record.agent_id) {
+            record.claude_session_id.as_deref()
+        } else {
+            None
+        };
+        if let Some(handle) = handle {
+            let mut cmd = format!(
+                "({})",
+                remote_kill_script(&remote_pid_file(key), &record.agent_id, false, RECLAIM_GRACE)
+            );
+            if let Some(uuid) = claude_uuid {
+                // 子 shell 里的 exit 不影响后面删锁；claude 被 KILL 后锁文件会残留，
+                // 下次 --resume 会被拒
+                let uuid = crate::runtime::ssh::shell_escape(uuid);
+                cmd.push_str(&format!("; rm -f ~/.claude/sessions/{uuid}/lock 2>/dev/null; true"));
+            }
+            let out = match exec_capture(handle, &cmd).await {
+                Ok(out) => out,
+                Err(e) => return ReclaimOutcome::Failed(format!("remote kill script failed: {e}")),
+            };
+            tracing::debug!(session = key, output = %out.trim(), "Remote reclaim script");
+            return match parse_remote_kill_output(&out) {
+                RemoteKillVerdict::Killed(detail) => ReclaimOutcome::Killed(detail),
+                RemoteKillVerdict::Gone(detail) => ReclaimOutcome::AlreadyGone(detail),
+                RemoteKillVerdict::Stale(detail) => {
+                    ReclaimOutcome::Skipped(format!("pid file stale: {detail}"))
+                }
+                RemoteKillVerdict::NoPid(_) => match claude_uuid {
+                    Some(uuid) => {
+                        if let Err(e) =
+                            exec_capture(handle, &legacy_claude_reclaim_command(uuid)).await
+                        {
+                            return ReclaimOutcome::Failed(format!("legacy pkill failed: {e}"));
+                        }
+                        ReclaimOutcome::Killed(format!("legacy pkill -f {uuid}"))
+                    }
+                    None => ReclaimOutcome::Skipped(
+                        "no pid file; session predates pid files and has no uuid to match".to_string(),
+                    ),
+                },
+                RemoteKillVerdict::NotDone(detail) => {
+                    ReclaimOutcome::Failed(format!("kill script did not finish: {detail}"))
+                }
+                RemoteKillVerdict::Unknown => ReclaimOutcome::Failed(format!(
+                    "unrecognized kill script output: {}",
+                    out.trim()
+                )),
+            };
+        }
+
+        let Some(pid) = record.pid else {
+            return ReclaimOutcome::Skipped("no pid recorded".to_string());
+        };
+        if pid <= 1 {
+            return ReclaimOutcome::Skipped(format!("unsafe pid {pid}"));
+        }
+        if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_err() {
+            cleanup_local_claude_files(pid, claude_uuid);
+            return ReclaimOutcome::AlreadyGone(format!("pid {pid} not running"));
+        }
+        if !local_reclaim_target_matches(record, pid) {
+            return ReclaimOutcome::Skipped(format!("pid {pid} belongs to another process"));
+        }
+        if !terminate_local_pid_and_wait(pid, RECLAIM_GRACE, false, true).await {
+            return ReclaimOutcome::Failed(format!("pid {pid} still alive after SIGKILL"));
+        }
+        cleanup_local_claude_files(pid, claude_uuid);
+        ReclaimOutcome::Killed(format!("pid {pid}"))
+    }
+
     /// Kill a still-running previous agent process before its replacement
     /// spawns. Without this, restoring over a live-but-unmanaged process
     /// (typical after a console restart) orphans the old one — it keeps
     /// running with the same claude session id and nobody holds its handle
     /// (the 61-duplicate `claude --resume` leak).
-    /// Local: SIGKILL by recorded pid, guarded by a cmdline check so a reused
-    /// pid with a stale claude pidfile can't get an innocent process killed.
-    /// Remote: the recorded pid is a channel id, meaningless after restart —
-    /// best-effort `pkill -f <uuid>` instead (every spawned claude carries the
-    /// uuid on its command line via --session-id/--resume).
+    /// 回收逻辑与启动回收共用 `reclaim_record`：本地按记录 pid（cmdline + 启动
+    /// 时间戳守卫，pid 被复用时不会误杀），远程按 pid 文件整组结束。
     async fn reclaim_stale_process(
         &self,
         adapter: &std::sync::Arc<dyn crate::agents::AgentAdapter>,
         record: &SessionRecord,
         project_path: &ProjectPath,
-        claude_session_id: &str,
         session_id: &SessionId,
     ) {
         // 旧进程若是本实例管理的（adapter 里还有 state、wait 任务在跑），
         // 杀它会被误报成崩溃——动手前置位抑制标记。
         adapter.suppress_crash_report(session_id);
-        let is_remote = self.remote_keywords().contains(&record.keyword);
-        if is_remote {
+        let handle = if self.remote_keywords().contains(&record.keyword) {
             let ctx = self.build_runtime_context(Some(project_path), "");
-            match SshRuntime::connect(&ctx).await {
-                Ok(rt) => {
-                    let uuid_esc = crate::runtime::ssh::shell_escape(claude_session_id);
-                    let cmd = format!(
-                        "pkill -f -- {uuid} 2>/dev/null; sleep 1; \
-                         rm -f ~/.claude/sessions/{uuid}/lock 2>/dev/null; true",
-                        uuid = uuid_esc
-                    );
-                    if let Err(e) =
-                        crate::runtime::ssh::exec_one_shot(&rt.shared_handle(), &cmd).await
-                    {
-                        tracing::warn!(session = %session_id, error = %e, "Remote reclaim of stale agent process failed");
-                    }
-                }
-                Err(e) => {
+            match tokio::time::timeout(RECLAIM_CONNECT_TIMEOUT, SshRuntime::connect(&ctx)).await {
+                Ok(Ok(rt)) => Some(rt.shared_handle()),
+                Ok(Err(e)) => {
                     tracing::warn!(session = %session_id, error = %e, "Remote reclaim skipped: SSH connect failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(session = %session_id, "Remote reclaim skipped: SSH connect timed out");
+                    return;
                 }
             }
-        } else if let Some(pid) = record.pid {
-            if self.is_process_alive(false, pid, session_id)
-                && local_reclaim_target_matches(record, pid)
-            {
-                tracing::info!(session = %session_id, pid, "Reclaiming stale agent process before restore");
-                if kill_local_pid_and_wait(pid, std::time::Duration::from_secs(2)).await {
-                    crate::agents::ClaudeAdapter::remove_claude_session_lock(claude_session_id);
-                }
-            }
-        }
+        } else {
+            None
+        };
+        let outcome = self.reclaim_record(&session_id.0, record, handle.as_ref()).await;
+        tracing::info!(session = %session_id, outcome = ?outcome, "Reclaimed stale agent process before restore");
     }
 
     /// Restore a previously closed session by spawning Claude with --resume <claude_session_id>.
@@ -1724,10 +2151,10 @@ impl SessionManager {
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-        self.reclaim_stale_process(&adapter, &record, &project_path, &claude_session_id, session_id)
+        self.reclaim_stale_process(&adapter, &record, &project_path, session_id)
             .await;
 
-        let runtime_ctx = self.build_runtime_context(Some(&project_path), &agent_id);
+        let runtime_ctx = self.session_runtime_context(Some(&project_path), &agent_id, &session_id.0);
         let handle = adapter.restore_session(&config, &runtime_ctx, session_id.clone(), &claude_session_id, &session_id.0, working_dir, record.model.as_deref()).await?;
 
         let pid = match &handle.state {
@@ -1810,7 +2237,7 @@ impl SessionManager {
         let session_id = SessionId(record.session_id.clone());
         let claude_session_id = record.claude_session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-        let runtime_ctx = self.build_runtime_context(Some(&project_path), &agent_id);
+        let runtime_ctx = self.session_runtime_context(Some(&project_path), &agent_id, &session_id.0);
         // A recorded claude_session_id means the transcript already exists on
         // disk; spawning with --session-id collides with it (the CLI rejects
         // "Session ID already in use"). Resume picks up the history instead.
@@ -1925,7 +2352,7 @@ impl SessionManager {
             // one and the old handle would be orphaned.
             let _ = self.stop_session(&session_id, false).await;
 
-            let runtime_ctx = self.build_runtime_context(project_path.as_ref(), &agent_id_ref);
+            let runtime_ctx = self.session_runtime_context(project_path.as_ref(), &agent_id_ref, &composite_key);
             let persisted_model = self.store.get(&composite_key).ok().flatten().and_then(|r| r.model);
 
             match adapter.resume_session(&agent_config, &runtime_ctx, session_id.clone(), &claude_session_id, &composite_key, working_dir, persisted_model.as_deref()).await {
@@ -2406,21 +2833,6 @@ mod reclaim_tests {
         );
     }
 
-    #[tokio::test]
-    async fn kill_local_pid_and_wait_kills_spawned_process() {
-        let pid = spawn_sleep();
-        assert!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok());
-        let gone = kill_local_pid_and_wait(pid, std::time::Duration::from_secs(2)).await;
-        assert!(gone, "killed process should be gone before timeout");
-        assert!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_err());
-    }
-
-    #[tokio::test]
-    async fn kill_local_pid_and_wait_returns_true_for_dead_pid() {
-        // PID 4 on macOS/Linux is not a userspace process; signal probe fails.
-        assert!(kill_local_pid_and_wait(4, std::time::Duration::from_millis(100)).await);
-    }
-
     #[test]
     fn local_process_cmdline_contains_matches_and_rejects() {
         let pid = spawn_sleep();
@@ -2453,25 +2865,32 @@ mod reclaim_tests {
             .expect("parse fixture pid")
     }
 
-    fn reclaim_record(pid: Option<u32>, started_at: Option<String>) -> SessionRecord {
+    fn stale_record(keyword: &str, agent_id: &str) -> SessionRecord {
         SessionRecord {
-            session_id: "kw/proj/claude/default".to_string(),
+            session_id: format!("{keyword}/proj/{agent_id}/default"),
             claude_session_id: None,
             project_id: None,
-            keyword: "kw".to_string(),
-            agent_id: "claude".to_string(),
-            agent_name: "claude".to_string(),
+            keyword: keyword.to_string(),
+            agent_id: agent_id.to_string(),
+            agent_name: agent_id.to_string(),
             status: "running".to_string(),
             prompt: String::new(),
             created_at: chrono::Utc::now(),
             create_time: 0,
             update_time: 0,
-            pid,
-            pid_started_at: started_at,
+            pid: None,
+            pid_started_at: None,
             idle_notify_enabled: false,
             model: None,
             last_error: None,
         }
+    }
+
+    fn claude_pid_record(pid: Option<u32>, started_at: Option<String>) -> SessionRecord {
+        let mut record = stale_record("kw", "claude");
+        record.pid = pid;
+        record.pid_started_at = started_at;
+        record
     }
 
     #[test]
@@ -2492,11 +2911,11 @@ mod reclaim_tests {
         let stamp = local_process_start_time(pid).expect("live fixture has a start time");
 
         // Same stamp as recorded at "spawn" → our own process, reclaimable
-        let record = reclaim_record(Some(pid), Some(stamp));
+        let record = claude_pid_record(Some(pid), Some(stamp));
         assert!(local_reclaim_target_matches(&record, pid));
 
         // A reused PID carries a different start time → foreign, never kill
-        let record = reclaim_record(Some(pid), Some("Wed Dec 31 23:59:59 2020".to_string()));
+        let record = claude_pid_record(Some(pid), Some("Wed Dec 31 23:59:59 2020".to_string()));
         assert!(!local_reclaim_target_matches(&record, pid));
 
         kill_pid(pid);
@@ -2508,13 +2927,71 @@ mod reclaim_tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
 
         // Legacy record (no captured stamp): historical best-effort behavior
-        let record = reclaim_record(Some(pid), None);
+        let record = claude_pid_record(Some(pid), None);
         assert!(local_reclaim_target_matches(&record, pid));
 
         // cmdline probe still rejects foreign process names
         assert!(!local_process_cmdline_contains(pid, "definitely-not-running"));
 
         kill_pid(pid);
+    }
+
+    #[test]
+    fn group_records_by_host_splits_local_and_groups_remote_by_keyword() {
+        let remote_keywords = std::collections::HashSet::from(["m4".to_string(), "lab".to_string()]);
+        let records = vec![
+            ("local/claude/s1".to_string(), stale_record("local", "claude")),
+            ("m4/proj/codex/s2".to_string(), stale_record("m4", "codex")),
+            ("m4/proj/claude/s3".to_string(), stale_record("m4", "claude")),
+            ("lab/proj/smartcode/s4".to_string(), stale_record("lab", "smartcode")),
+        ];
+        let (local, remote) = group_records_by_host(records, &remote_keywords);
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].0, "local/claude/s1");
+        assert_eq!(remote.len(), 2);
+        let mut m4: Vec<&str> = remote["m4"].iter().map(|(k, _)| k.as_str()).collect();
+        m4.sort();
+        assert_eq!(m4, ["m4/proj/claude/s3", "m4/proj/codex/s2"]);
+        assert_eq!(remote["lab"].len(), 1);
+    }
+
+    #[test]
+    fn should_mark_stopped_keeps_only_failures_running() {
+        assert!(should_mark_stopped(&ReclaimOutcome::Killed("pid 1".into())));
+        assert!(should_mark_stopped(&ReclaimOutcome::AlreadyGone("pid 1".into())));
+        assert!(should_mark_stopped(&ReclaimOutcome::Skipped("pid reused".into())));
+        // 主机不可达：保留 running，下次启动再试
+        assert!(!should_mark_stopped(&ReclaimOutcome::Failed("ssh connect failed".into())));
+    }
+
+    #[test]
+    fn stale_record_status_covers_running_and_waiting_approval_only() {
+        for status in ["running", "waiting_approval"] {
+            assert!(is_stale_record_status(status), "{status}");
+        }
+        for status in ["stopped", "complete", "error", ""] {
+            assert!(!is_stale_record_status(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn legacy_claude_reclaim_command_removes_lock_before_pkill() {
+        let cmd = legacy_claude_reclaim_command("0f1e2d3c-aaaa-4bbb-8ccc-1234567890ab");
+        // 锁先删：pkill -f 会匹配到运行本命令的 shell 自己，之后的语句不会执行
+        let lock = cmd.find("~/.claude/sessions/").expect("lock removal present");
+        let pkill = cmd.find("pkill -f -- ").expect("pkill present");
+        assert!(lock < pkill);
+        assert!(cmd.contains("~/.claude/sessions/0f1e2d3c-aaaa-4bbb-8ccc-1234567890ab/lock"));
+        // uuid 被注入 shell 特殊字符时必须转义
+        let escaped = legacy_claude_reclaim_command("a'b");
+        assert!(escaped.contains("'a'\\''b'"), "{escaped}");
+    }
+
+    #[test]
+    fn is_claude_agent_treats_legacy_empty_id_as_claude() {
+        assert!(is_claude_agent(""));
+        assert!(is_claude_agent("claude"));
+        assert!(!is_claude_agent("codex"));
     }
 }
 
@@ -2563,5 +3040,34 @@ mod idle_scan_tests {
         assert!(should_update_prompt_tail("帮我看看这个报错"));
         assert!(should_update_prompt_tail("/compact 压缩上下文"));
         assert!(should_update_prompt_tail(""));
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn active_statuses_are_targets_even_without_process() {
+        for status in [
+            SessionStatus::Starting,
+            SessionStatus::Running,
+            SessionStatus::WaitingApproval,
+            SessionStatus::Restarting,
+        ] {
+            assert!(is_shutdown_target(status.clone(), false), "{status:?}");
+            assert!(is_shutdown_target(status.clone(), true), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_statuses_are_targets_only_while_process_alive() {
+        // UI 已显示"已停止"但进程还在 —— 本次修复的现象，必须回收
+        assert!(is_shutdown_target(SessionStatus::Stopped, true));
+        assert!(is_shutdown_target(SessionStatus::Complete, true));
+        assert!(is_shutdown_target(SessionStatus::Error, true));
+        assert!(!is_shutdown_target(SessionStatus::Stopped, false));
+        assert!(!is_shutdown_target(SessionStatus::Complete, false));
+        assert!(!is_shutdown_target(SessionStatus::Error, false));
     }
 }

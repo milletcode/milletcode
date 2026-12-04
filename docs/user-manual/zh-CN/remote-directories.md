@@ -49,7 +49,7 @@ remote_mode = "ssh"              # 远程模式
 claude = "/home/deploy/.local/bin/claude"   # 远程主机上 claude CLI 的绝对路径
 ```
 
-保存后重启服务（`make service-restart`），工作台项目列表里就会出现这台主机上的项目。
+保存后重启服务（macOS：`launchctl unload` 后再 `launchctl load ~/Library/LaunchAgents/com.milletcode.milletcode.plist`；Linux：`sudo systemctl restart milletcode`），工作台项目列表里就会出现这台主机上的项目。
 
 ## 3. 可选开关
 

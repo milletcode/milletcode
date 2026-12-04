@@ -9,6 +9,10 @@
  *
  * The pool maintains a session→projectKey mapping so callers can send
  * messages by session_id without knowing the projectKey.
+ *
+ * A connection whose last subscriber left is closed after a short grace: the
+ * server caps live connections at max_total_sessions, so an idle one would
+ * hold a slot that the next project page needs.
  */
 
 import { apiFetch } from './api'
@@ -31,6 +35,70 @@ export const GLOBAL_WS_KEY = '__global_ws__'
 // Consecutive reconnect attempts per projectKey — drives the backoff below.
 // Reset to zero whenever a connection opens successfully.
 const reconnectAttempts = new Map<string, number>()
+
+// Pending reconnect timer per projectKey. initWebSocket clears it so a manual
+// retry never forks a second retry chain: each rejected attempt schedules its
+// own timer, and two chains running in parallel collapse the ~12s backoff into
+// a steady hammering of /api/ws-ticket.
+const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function clearReconnectTimer(projectKey: string) {
+  const timer = reconnectTimers.get(projectKey)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    reconnectTimers.delete(projectKey)
+  }
+}
+
+// A project connection whose last subscriber left. Closed after a grace so a
+// same-project navigation (whose loadSession runs two fetches first) can still
+// reuse it.
+const IDLE_CLOSE_DELAY_MS = 1_000
+const idleCloseTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function clearIdleClose(projectKey: string) {
+  const timer = idleCloseTimers.get(projectKey)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    idleCloseTimers.delete(projectKey)
+  }
+}
+
+function scheduleIdleClose(projectKey: string) {
+  if (idleCloseTimers.has(projectKey)) return
+  idleCloseTimers.set(
+    projectKey,
+    setTimeout(() => {
+      idleCloseTimers.delete(projectKey)
+      closeWebSocket(projectKey)
+    }, IDLE_CLOSE_DELAY_MS),
+  )
+}
+
+// Bumped by initWebSocket and closeWebSocket: a ws-ticket fetch still in flight
+// when its connection is closed (or superseded by a newer attempt) must not
+// open a socket afterwards.
+const connGeneration = new Map<string, number>()
+
+function bumpGeneration(projectKey: string) {
+  const generation = (connGeneration.get(projectKey) ?? 0) + 1
+  connGeneration.set(projectKey, generation)
+  return generation
+}
+
+// One rejection warning per projectKey per cooldown — the backend closes the
+// connection right after the frame and backoff retries every ≤15s, so an
+// unthrottled toast would spam the notification bar.
+const REJECT_WARN_COOLDOWN_MS = 60_000
+const lastRejectWarn = new Map<string, number>()
+
+function shouldWarnRejected(projectKey: string): boolean {
+  const now = Date.now()
+  const last = lastRejectWarn.get(projectKey) ?? 0
+  if (now - last < REJECT_WARN_COOLDOWN_MS) return false
+  lastRejectWarn.set(projectKey, now)
+  return true
+}
 
 // Session → projectKey mapping for routing messages
 const sessionToProject = new Map<string, string>()
@@ -57,6 +125,8 @@ export function getWSStatus(projectKey?: string): WSStatus {
   // Aggregate: connected if ANY session-capable connection is connected.
   // The broadcast-only global channel is excluded — it cannot carry client
   // traffic (approvals etc.), so counting it would mask real disconnections.
+  // Idle project connections are released, so a page holding none (session
+  // list) legitimately reads 'disconnected' and must fall back to REST.
   const statuses = [...statusMap.entries()]
     .filter(([key]) => key !== GLOBAL_WS_KEY)
     .map(([, status]) => status)
@@ -83,7 +153,15 @@ export function subscribeWSStatus(projectKey: string | undefined, fn: StatusList
  * The session WS cannot use Basic auth (browser WS API cannot set headers),
  * so a one-time ticket is minted over an authenticated REST call first.
  */
-export function initWebSocket(projectKey: string) {
+export function initWebSocket(projectKey: string, opts?: { manual?: boolean }) {
+  clearReconnectTimer(projectKey)
+  clearIdleClose(projectKey)
+  const generation = bumpGeneration(projectKey)
+  // A user-clicked retry must surface the rejection again even if the automatic
+  // reconnect loop toasted within the cooldown — the throttle is for machines,
+  // not for people asking "is it still full?".
+  if (opts?.manual) lastRejectWarn.delete(projectKey)
+
   const existing = wsPool.get(projectKey)
   if (existing && (existing.readyState === WebSocket.CONNECTING || existing.readyState === WebSocket.OPEN)) {
     return
@@ -103,9 +181,11 @@ export function initWebSocket(projectKey: string) {
   apiFetch('/api/ws-ticket', { method: 'POST' })
     .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`ws-ticket ${res.status}`))))
     .then(({ ticket }) => {
+      if (connGeneration.get(projectKey) !== generation) return
       connectWithTicket(projectKey, ticket)
     })
     .catch(() => {
+      if (connGeneration.get(projectKey) !== generation) return
       setStatus(projectKey, 'disconnected')
     })
 }
@@ -164,7 +244,13 @@ function connectWithTicket(projectKey: string, ticket: string) {
     const attempt = reconnectAttempts.get(projectKey) ?? 0
     const delay = Math.min(3000 * 2 ** attempt, 15000)
     reconnectAttempts.set(projectKey, attempt + 1)
-    setTimeout(() => initWebSocket(projectKey), delay)
+    reconnectTimers.set(
+      projectKey,
+      setTimeout(() => {
+        reconnectTimers.delete(projectKey)
+        initWebSocket(projectKey)
+      }, delay),
+    )
   }
 
   ws.onerror = () => {
@@ -172,12 +258,22 @@ function connectWithTicket(projectKey: string, ticket: string) {
   }
 
   ws.onmessage = (event) => {
+    let msg: any
     try {
-      const msg = JSON.parse(event.data)
-      if (onMessage) onMessage(msg)
+      msg = JSON.parse(event.data)
     } catch {
       // ignore parse errors
+      return
     }
+    if (msg.type === 'connection_rejected') {
+      // Admission limit: the backend closes the connection right after this
+      // frame. Throttle the toast, and pin the next reconnect to the long end
+      // of the backoff (~12s) so freed slots are picked up without log spam.
+      reconnectAttempts.set(projectKey, 2)
+      if (shouldWarnRejected(projectKey) && onMessage) onMessage(msg)
+      return
+    }
+    if (onMessage) onMessage(msg)
   }
 }
 
@@ -216,6 +312,7 @@ export function isSessionSubscribed(sessionId: string): boolean {
  */
 export function subscribeSession(sessionId: string, projectKey: string) {
   registerSessionProject(sessionId, projectKey)
+  clearIdleClose(projectKey)
 
   const subscribed = subscribedSets.get(projectKey) || new Set()
   subscribedSets.set(projectKey, subscribed)
@@ -241,22 +338,26 @@ export function subscribeSession(sessionId: string, projectKey: string) {
 }
 
 /**
- * Unsubscribe from a session.
+ * Unsubscribe from a session. The project connection is released once its
+ * last subscriber is gone (after IDLE_CLOSE_DELAY_MS).
  */
 export function unsubscribeSession(sessionId: string, projectKey?: string) {
   const key = projectKey || sessionToProject.get(sessionId)
   if (!key) return
 
+  subscribedSets.get(key)?.delete(sessionId)
+  expectingReplay.get(key)?.delete(sessionId)
+
   const ws = wsPool.get(key)
   if (ws && ws.readyState === WebSocket.OPEN) {
-    subscribedSets.get(key)?.delete(sessionId)
-    expectingReplay.get(key)?.delete(sessionId)
     ws.send(JSON.stringify({
       type: 'unsubscribe_session',
       session_id: sessionId,
     }))
   }
   sessionToProject.delete(sessionId)
+
+  if ((subscribedSets.get(key)?.size ?? 0) === 0) scheduleIdleClose(key)
 }
 
 /**
@@ -296,19 +397,24 @@ export function sendWSMessage(msg: any, projectKey?: string) {
 }
 
 /**
- * Close a project's WebSocket connection.
+ * Close a project's WebSocket connection and cancel its pending reconnect.
  */
 export function closeWebSocket(projectKey: string) {
+  clearReconnectTimer(projectKey)
+  clearIdleClose(projectKey)
+  bumpGeneration(projectKey)
+  reconnectAttempts.delete(projectKey)
+
   const ws = wsPool.get(projectKey)
   if (ws) {
     ws.onclose = null // prevent auto-reconnect
     ws.close()
     wsPool.delete(projectKey)
-    subscribedSets.delete(projectKey)
-    expectingReplay.delete(projectKey)
-    statusMap.delete(projectKey)
-    setStatus(projectKey, 'disconnected')
   }
+  subscribedSets.delete(projectKey)
+  expectingReplay.delete(projectKey)
+  statusMap.delete(projectKey)
+  setStatus(projectKey, 'disconnected')
 }
 
 /**

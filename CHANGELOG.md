@@ -2,6 +2,12 @@
 
 Milletcode® multi-agent scheduling platform — every step forward, written down here. The Chinese edition lives in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## v0.12.1
+
+- **No agents left running after a restart**: when Milletcode stops or restarts, every running agent now shuts down cleanly; and anything left behind by an unexpected exit is cleaned up automatically the next time it starts — remote environments included.
+- **Stops that really stop on remote environments**: stopping a session on a remote machine now ends the whole agent process tree, so nothing keeps running quietly in the background.
+- **No more false "session limit reached" errors**: leaving or closing a session page frees its slot right away, so only the sessions you actually have open count toward the limit; and when the limit really is reached, you are told why in plain words instead of a cryptic connection error.
+
 ## v0.12.0
 
 - **Browser notifications**: with the page in the background nothing slips by — approvals, agent questions, and finished replies pop up as browser notifications, and one click takes you to the right page; they arrive on every page, and you can enable them in Settings.

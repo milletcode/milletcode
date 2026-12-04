@@ -47,6 +47,12 @@ pub struct RuntimeContext {
     /// Extra env vars injected into the agent process (e.g. gitea credentials
     /// for /git issue — project-level 需求接收 config, falling back to [git.issue]).
     pub gitea_env: Vec<(String, String)>,
+    /// 会话 pid 文件 stem（会话复合键编码）。带会话上下文的 spawn 由 session_manager
+    /// 填入，远程运行时据此在远端写 pid 文件并 `exec` 启动，供进程组回收定位；
+    /// 工具性调用（git status 等）留空。
+    pub session_tag: String,
+    /// pid 文件对应的 agent 标识（远程 pid 复用时的 cmdline 守卫）
+    pub agent_tag: String,
 }
 
 /// Abstract interface for agent adapters.

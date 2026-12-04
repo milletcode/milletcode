@@ -292,7 +292,7 @@
 
   // 会话信息 + 历史 + WS 连接。失败只渲染错误与重试按钮（WS 超时、后端
   // 不可达等），由 loadSession 重新走完整加载。
-  async function loadSession() {
+  async function loadSession(manualRetry = false) {
     if (!sessionKey || !projectKey) return
     error = null
     isLoading = true
@@ -327,7 +327,7 @@
       pendingSettleScroll = true
 
       // Initialize WebSocket connection
-      initWebSocket(projectKey)
+      initWebSocket(projectKey, { manual: manualRetry })
 
       // Wait for connection
       let attempts = 0
@@ -734,7 +734,7 @@
       <div class="text-center">
         <div class="text-red-500 mb-3">{error}</div>
         <button
-          onclick={() => loadSession()}
+          onclick={() => loadSession(true)}
           class="px-4 py-1.5 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded-lg text-sm text-gray-300 transition-colors"
         >
           {$_('connection.retry')}

@@ -273,6 +273,19 @@ function handleWSMessage(msg: any) {
       break
     }
 
+    case 'connection_rejected': {
+      // Admission limit on the server (max_total_sessions). The upgrade itself
+      // succeeded — this frame is the only way to know it wasn't a network
+      // error. Message text comes from the server.
+      addNotification({
+        id: `ws-rejected-${Date.now()}`,
+        level: 'warning',
+        message: msg.message || `Connection limit reached (max ${msg.max ?? '?'})`,
+        ts: Date.now(),
+      })
+      break
+    }
+
     case 'session_restarted': {
       // Stale request_ids must not block a resumed session's fresh ones
       removeApproval(sessionId)

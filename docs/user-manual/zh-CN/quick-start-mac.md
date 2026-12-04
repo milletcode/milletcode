@@ -15,7 +15,7 @@
 ## 1. 一条命令安装
 
 ```bash
-curl -sfL https://milletcode.com/install.sh | sh -
+curl -sfL https://milletcode.com/install.sh | sh
 ```
 
 脚本会自动完成：
@@ -26,7 +26,7 @@ curl -sfL https://milletcode.com/install.sh | sh -
 
 **安装输出的最后一行是随机生成的登录凭据**（形如 `Login credentials: user-xxxx / xxxx`），请妥善保存。
 
-可选项：钉住版本 `MILLETCODE_VERSION=v0.11.1 curl -sfL … | sh -`；只允许本机访问时加 `MILLETCODE_HOST=127.0.0.1`。
+可选项（变量要写在 `sh` 前面，写在 `curl` 前面不生效）：钉住版本 `curl -sfL https://milletcode.com/install.sh | MILLETCODE_VERSION=vX.Y.Z sh`；只允许本机访问时换成 `MILLETCODE_HOST=127.0.0.1`。
 
 ## 2. 访问工作台
 

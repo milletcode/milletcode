@@ -13,9 +13,14 @@ pub mod tunnel;
 pub mod web_proxy;
 
 pub use local::LocalRuntime;
-pub use process::Process;
+pub use process::{Process, ProcessControl};
 pub use sftp::SftpClient;
 pub use ssh::{SharedSshHandle, SshHandler, SshRuntime, parse_ssh_config};
+pub(crate) use local::{local_process_cmdline_contains, terminate_local_pid_and_wait};
+pub(crate) use ssh::{
+    RemoteKillVerdict, exec_capture, parse_remote_kill_output, pid_file_stem, remote_kill_pid_script, remote_kill_script,
+    remote_pid_file,
+};
 
 use anyhow::Result;
 use async_trait::async_trait;

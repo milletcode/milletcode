@@ -6,7 +6,7 @@
   import debugIcon from '../../assets/debug-icon.svg'
   import { apiFetch } from '$lib/api'
 
-  interface ClaudeSession {
+  interface AgentProcess {
     pid: string
     session_uuid: string
     host: string
@@ -15,10 +15,11 @@
     agent: string
     session: string
     command: string
+    kind: string
   }
 
   interface PsData {
-    entries: ClaudeSession[]
+    entries: AgentProcess[]
     raw: string
   }
 
@@ -66,6 +67,12 @@
   let psInterval: ReturnType<typeof setInterval>
   let logInterval: ReturnType<typeof setInterval>
 
+  // Kill confirmation: the selected row plus whether to take the whole process group
+  let killTarget = $state<AgentProcess | null>(null)
+  let killGroup = $state(false)
+  let killBusy = $state(false)
+  let killMessage = $state<string | null>(null)
+
   function loadPosition(): { x: number; y: number } | null {
     try {
       const raw = localStorage.getItem(STORAGE_KEY)
@@ -99,7 +106,50 @@
       const res = await apiFetch('/api/debug/ps')
       const data = await res.json()
       psData = data
+      // The target vanished from the list (already exited) — drop the stale confirmation
+      if (killTarget && !killBusy && !data.entries?.some((e: AgentProcess) => e.host === killTarget!.host && e.pid === killTarget!.pid)) {
+        killTarget = null
+        killGroup = false
+      }
     } catch {}
+  }
+
+  function openKillConfirm(entry: AgentProcess) {
+    killTarget = entry
+    killGroup = false
+    killMessage = null
+  }
+
+  function cancelKill() {
+    if (killBusy) return
+    killTarget = null
+    killGroup = false
+  }
+
+  async function confirmKill() {
+    if (!killTarget || killBusy) return
+    killBusy = true
+    const target = killTarget
+    try {
+      const res = await apiFetch('/api/debug/ps/kill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: target.host,
+          pid: Number(target.pid),
+          group: killGroup,
+          agent_tag: target.kind,
+        }),
+      })
+      const data = await res.json()
+      killMessage = data.ok ? `Done: ${data.detail}` : `Failed: ${data.detail ?? res.status}`
+    } catch {
+      killMessage = 'Failed: request error'
+    }
+    killBusy = false
+    killTarget = null
+    killGroup = false
+    fetchPs()
   }
 
   function bringToFront() {
@@ -419,16 +469,19 @@
         <!-- PS Section -->
         <section>
           <h3 class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
-            Claude Processes
+            Agent Processes
           </h3>
 
           {#if !psData}
             <p class="text-sm text-gray-500">Loading...</p>
           {:else if psData.entries.length === 0}
             <div class="bg-gray-800/50 border border-gray-700 rounded-lg px-4 py-3">
-              <p class="text-sm text-gray-400">No claude processes found</p>
+              <p class="text-sm text-gray-400">No agent processes found</p>
             </div>
           {:else}
+            {#if killMessage}
+              <p class="text-xs text-gray-400 mb-2 break-all">{killMessage}</p>
+            {/if}
             <div class="overflow-x-auto rounded-lg border border-gray-700">
               <table class="w-full text-xs">
                 <thead>
@@ -439,10 +492,11 @@
                     <th class="px-3 py-2 text-left font-medium">Session</th>
                     <th class="px-3 py-2 text-left font-medium">PID</th>
                     <th class="px-3 py-2 text-left font-medium">UUID</th>
+                    <th class="px-3 py-2 text-right font-medium">Actions</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-gray-800">
-                  {#each psData.entries as entry}
+                  {#each psData.entries as entry (entry.host + ':' + entry.pid)}
                     <tr class="text-gray-300 hover:bg-gray-800/50">
                       <td class="px-3 py-1.5 font-mono whitespace-nowrap">
                         {#if entry.host !== 'local'}
@@ -456,8 +510,48 @@
                       <td class="px-3 py-1.5 text-gray-400 truncate max-w-[80px]">{entry.agent}</td>
                       <td class="px-3 py-1.5 truncate max-w-[80px]">{entry.session}</td>
                       <td class="px-3 py-1.5 font-mono">{entry.pid}</td>
-                      <td class="px-3 py-1.5 font-mono text-gray-500">{entry.session_uuid.slice(0, 8)}</td>
+                      <td class="px-3 py-1.5 font-mono text-gray-500">{entry.session_uuid ? entry.session_uuid.slice(0, 8) : '—'}</td>
+                      <td class="px-3 py-1.5 text-right whitespace-nowrap">
+                        <button
+                          onclick={() => openKillConfirm(entry)}
+                          disabled={killBusy || killTarget !== null}
+                          class="text-red-400 hover:text-red-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors px-2 py-0.5 rounded hover:bg-gray-800"
+                        >
+                          Kill
+                        </button>
+                      </td>
                     </tr>
+                    {#if killTarget && killTarget.host === entry.host && killTarget.pid === entry.pid}
+                      <tr class="bg-gray-800/70">
+                        <td colspan="7" class="px-3 py-3">
+                          <p class="text-gray-400">
+                            Terminate this process on <span class="font-mono text-gray-200">{entry.host}</span>?
+                            pid <span class="font-mono text-gray-200">{entry.pid}</span>
+                          </p>
+                          <p class="font-mono text-[10px] text-gray-500 break-all mt-1" title={entry.command}>{entry.command}</p>
+                          <label class="flex items-center gap-2 mt-2 text-gray-300 cursor-pointer">
+                            <input type="checkbox" bind:checked={killGroup} disabled={killBusy} class="accent-red-500" />
+                            <span>Also terminate the whole process tree (its process group and any running tool commands)</span>
+                          </label>
+                          <div class="flex justify-end gap-2 mt-3">
+                            <button
+                              onclick={cancelKill}
+                              disabled={killBusy}
+                              class="px-3 py-1 text-xs text-gray-300 hover:text-white rounded hover:bg-gray-700 disabled:opacity-40"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              onclick={confirmKill}
+                              disabled={killBusy}
+                              class="px-3 py-1 text-xs text-white bg-red-600 hover:bg-red-500 rounded disabled:opacity-40"
+                            >
+                              {killBusy ? 'Terminating…' : 'Terminate'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    {/if}
                   {/each}
                 </tbody>
               </table>

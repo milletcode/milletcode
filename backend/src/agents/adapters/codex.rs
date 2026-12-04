@@ -1792,6 +1792,11 @@ impl AgentAdapter for CodexAdapter {
         *state.suppress_crash.lock() = true;
         // rollout 由 codex 增量落盘，无需优雅收尾；直接硬杀
         state.kill_notify.notify_one();
+        // 同步等到 wait 任务确认退出：返回即进程已不在，优雅关闭据此判定收尾完成
+        let dead_rx = state.dead_rx.lock().await.take();
+        if let Some(rx) = dead_rx {
+            let _ = rx.await;
+        }
         Ok(())
     }
 
@@ -1889,6 +1894,8 @@ mod tests {
             ssh_passphrase: None,
             ssh_password: None,
             gitea_env: vec![],
+            session_tag: String::new(),
+            agent_tag: String::new(),
         }
     }
 

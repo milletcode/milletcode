@@ -101,6 +101,7 @@ pub fn create_router(state: Arc<AppState>) -> Router<()> {
         .route("/api/commands/{id}", delete(commands::delete_command))
         .merge(uploads::upload_route(state.clone()))
         .route("/api/debug/ps", get(debug::ps))
+        .route("/api/debug/ps/kill", post(debug::kill_ps))
         // Port forwarding routes — id contains '/' (session key), wildcard match
         .route("/api/forwards", get(forwards::list_forwards).post(forwards::create_forward))
         .route("/api/forwards/scan", post(forwards::scan))

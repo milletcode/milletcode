@@ -14,7 +14,7 @@ This guide installs Milletcode on a Linux server with a single command and regis
 ## 1. One-line install
 
 ```bash
-curl -sfL https://milletcode.com/install.sh | sh -
+curl -sfL https://milletcode.com/install.sh | sh
 ```
 
 The installer takes care of everything:
@@ -25,7 +25,7 @@ The installer takes care of everything:
 
 **The last line of the installer output is your randomly generated login credentials** (e.g. `Login credentials: user-xxxx / xxxx`) — save it.
 
-Options: pin a version with `MILLETCODE_VERSION=v0.11.1 curl -sfL … | sh -`; add `MILLETCODE_HOST=127.0.0.1` to bind locally only.
+Options (put the variable in front of `sh`; in front of `curl` it has no effect): pin a version with `curl -sfL https://milletcode.com/install.sh | MILLETCODE_VERSION=vX.Y.Z sh`; to bind locally only, use `MILLETCODE_HOST=127.0.0.1` instead.
 
 ## 2. Open the workbench
 

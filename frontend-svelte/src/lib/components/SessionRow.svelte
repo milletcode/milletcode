@@ -172,7 +172,7 @@
     if (session.session_key) {
       const parts = session.session_key.split('/')
       if (parts.length === 4) {
-        unsubscribeSession(session.id, parts.slice(0, 2).join('/'))
+        unsubscribeSession(session.id, parts.slice(0, 3).join('/'))
       }
     }
   }

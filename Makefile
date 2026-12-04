@@ -228,6 +228,12 @@ init:
 # 不注入的话会话里 PATH 全丢。做法：安装时用交互式 shell（zsh -ic / bash -ic）
 # 真实加载一次用户的 rc 文件，把得到的完整 PATH 烧进服务定义。以后 PATH 有变
 # （如 nvm 升级版本）重跑 make service-install 即同步。取不到时回退通用列表。
+#
+# 停止超时：后端收到 SIGTERM 后先整组回收 agent 进程（预算 15s）再退出，plist
+# 写 ExitTimeOut=30 / systemd 写 TimeoutStopSec=30 给它留足时间（launchd 默认
+# 只等 20s）。注意 Linux systemd 默认 KillMode=control-group，服务停止时整个
+# cgroup 连同 agent 起的 dev server 一起被杀；"服务重启不丢 dev server"只在
+# macOS launchd 下成立（launchd 只杀服务进程本身）。
 service-install: build
 	@SVC_PATH=$$( \
 		if command -v zsh >/dev/null 2>&1 && [ -f "$$HOME/.zshrc" ]; then \
@@ -272,6 +278,8 @@ service-install: build
 			'    <true/>' \
 			'    <key>KeepAlive</key>' \
 			'    <true/>' \
+			'    <key>ExitTimeOut</key>' \
+			'    <integer>30</integer>' \
 			'    <key>StandardOutPath</key>' \
 			"    <string>$$LOG_DIR/milletcode.log</string>" \
 			'    <key>StandardErrorPath</key>' \
@@ -309,6 +317,7 @@ service-install: build
 			'ExecStart=/usr/local/bin/milletcode --host $(HOST)' \
 			'Restart=on-failure' \
 			'RestartSec=5' \
+			'TimeoutStopSec=30' \
 			'Environment=MILETCODE_STATIC_CACHE_CONTROL=0' \
 			"    Environment=PATH=$$SVC_PATH" \
 			'' \

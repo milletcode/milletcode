@@ -228,11 +228,11 @@ jobs:
 
           **One-line install** (macOS / Linux, recommended):
 
-              curl -sfL https://milletcode.com/install.sh | sh -
+              curl -sfL https://milletcode.com/install.sh | sh
 
-          Pin this version:
+          Pin this version (the variable goes in front of `sh`):
 
-              MILLETCODE_VERSION=@TAG@ curl -sfL https://milletcode.com/install.sh | sh -
+              curl -sfL https://milletcode.com/install.sh | MILLETCODE_VERSION=@TAG@ sh
 
           **Docker**:
 

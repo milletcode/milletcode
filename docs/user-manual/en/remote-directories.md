@@ -49,7 +49,7 @@ remote_mode = "ssh"              # remote mode
 claude = "/home/deploy/.local/bin/claude"   # absolute path of claude on the remote host
 ```
 
-Restart the service (`make service-restart`) and projects on that host appear in the workbench project list.
+Restart the service (`launchctl unload` then `launchctl load ~/Library/LaunchAgents/com.milletcode.milletcode.plist` on macOS; `sudo systemctl restart milletcode` on Linux) and projects on that host appear in the workbench project list.
 
 ## 3. Optional switches
 

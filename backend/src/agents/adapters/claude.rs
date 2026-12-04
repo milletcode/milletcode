@@ -13,7 +13,7 @@ use crate::agents::{AgentAdapter, AgentEvent, RuntimeContext, SessionHandle, Ses
 use crate::agents::types::{ApprovalResponse, SessionId, SessionStatus};
 use crate::config::{AgentConfig, ConfigManager};
 use crate::logging::is_session_log_enabled;
-use crate::runtime::{LocalRuntime, Process, Runtime, SftpClient, SshRuntime};
+use crate::runtime::{LocalRuntime, Process, ProcessControl, Runtime, SftpClient, SshRuntime};
 
 pub struct ClaudeAdapter {
     event_bus: std::sync::Arc<crate::events::EventBus>,
@@ -67,6 +67,7 @@ impl ClaudeAdapter {
     }
 
     /// Spawn a Claude process using the Runtime abstraction
+    #[allow(clippy::type_complexity)]
     async fn spawn_claude_process(
         config: &AgentConfig,
         ctx: &RuntimeContext,
@@ -74,7 +75,7 @@ impl ClaudeAdapter {
         is_resume: bool,
         name: Option<&str>,
         working_dir: Option<&str>,
-    ) -> Result<(Box<dyn Process>, Box<dyn tokio::io::AsyncRead + Send + Unpin>, Box<dyn tokio::io::AsyncWrite + Send + Unpin>, u32, std::sync::Arc<parking_lot::Mutex<String>>)> {
+    ) -> Result<(Box<dyn Process>, Box<dyn tokio::io::AsyncRead + Send + Unpin>, Box<dyn tokio::io::AsyncWrite + Send + Unpin>, u32, std::sync::Arc<parking_lot::Mutex<String>>, Option<ProcessControl>)> {
         let (cmd, args) = Self::build_command(config, ctx, claude_session_id, is_resume, name);
         let env = Self::build_env(config, ctx);
         let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -128,6 +129,9 @@ impl ClaudeAdapter {
                 })?
         };
 
+        // 进程组控制句柄：wait 任务启动后就会 take() 走 process 本体，
+        // stop/优雅关闭只能靠这份句柄向进程组发信号，必须在 spawn 时取好。
+        let control = process.control();
         let pid = process.id();
         let stdout = process.take_stdout().ok_or_else(|| anyhow::anyhow!("stdout not available"))?;
         let stdin = process.take_stdin().ok_or_else(|| anyhow::anyhow!("stdin not available"))?;
@@ -157,7 +161,7 @@ impl ClaudeAdapter {
             });
         }
 
-        Ok((process, stdout, stdin, pid, stderr_tail))
+        Ok((process, stdout, stdin, pid, stderr_tail, control))
     }
 
     /// Spawn the stdout reader task that parses Claude's stream-json output
@@ -434,12 +438,16 @@ impl ClaudeAdapter {
         stderr_tail: std::sync::Arc<parking_lot::Mutex<String>>,
         tx: mpsc::Sender<AgentEvent>,
         suppress_crash: std::sync::Arc<parking_lot::Mutex<bool>>,
+        alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let process_for_wait = process.clone();
         let suffix = log_suffix.to_string();
         tokio::spawn(async move {
             if let Some(mut p) = process_for_wait.lock().await.take() {
                 let status = p.wait().await;
+                // 进程确已退出（含被平台 TERM/KILL）：has_process 据此判活，
+                // 不再看 process 槽位——它在 wait 开始前就被 take() 空了。
+                alive.store(false, std::sync::atomic::Ordering::Release);
                 tracing::info!(?status, "Claude Code process exited {}", suffix);
 
                 // Only emit Stopped/Error for abnormal exits.
@@ -554,7 +562,7 @@ impl AgentAdapter for ClaudeAdapter {
         }
 
         let wd = working_dir.as_deref();
-        let (process, stdout, stdin, pid, stderr_tail) = Self::spawn_claude_process(
+        let (process, stdout, stdin, pid, stderr_tail, control) = Self::spawn_claude_process(
             config,
             ctx,
             Some(claude_session_id),
@@ -587,7 +595,8 @@ impl AgentAdapter for ClaudeAdapter {
 
         let process_arc = std::sync::Arc::new(TokioMutex::new(Some(process)));
         let suppress = std::sync::Arc::new(parking_lot::Mutex::new(false));
-        Self::spawn_wait_task(process_arc.clone(), self.event_bus.clone(), session_id.clone(), "", stderr_tail.clone(), tx.clone(), suppress.clone());
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        Self::spawn_wait_task(process_arc.clone(), self.event_bus.clone(), session_id.clone(), "", stderr_tail.clone(), tx.clone(), suppress.clone(), alive.clone());
 
         let state = ClaudeSessionState {
             tx,
@@ -598,6 +607,8 @@ impl AgentAdapter for ClaudeAdapter {
             process: process_arc,
             pending_control,
             suppress_crash: suppress,
+            control,
+            alive,
         };
         self.sessions.lock().insert(session_id.clone(), state);
 
@@ -779,48 +790,49 @@ impl AgentAdapter for ClaudeAdapter {
             ts: AgentEvent::now(),
         });
 
-        let process_opt = {
+        let state = {
             let mut sessions = self.sessions.lock();
             // Only remove if the entry matches — restore may have replaced it
-            sessions.remove(&session.id).map(|state| {
-                *state.suppress_crash.lock() = true;
-                state.cancel.cancel();
-                state.process
-            })
+            sessions.remove(&session.id)
         };
 
-        if let Some(process) = process_opt {
-            let session_id = session.id.0.clone();
-            // Spawn the kill sequence so the caller isn't blocked. Must await the
-            // lock, not try_lock: the mutex is briefly held by in-flight stdin
-            // writes / reader tasks, and a failed try_lock silently skipped the
-            // kill — state was already removed from the map, so the process kept
-            // running with nobody holding its handle (the leaked-children bug).
-            tokio::spawn(async move {
-                let mut p = process.lock().await;
-                if let Some(mut proc) = p.take() {
-                    // Use Process::kill() which maps to SIGKILL for local processes
-                    // and channel.close() for remote SSH processes
-                    if let Err(e) = proc.kill().await {
-                        tracing::warn!(session = %session_id, error = %e, "Failed to kill session process");
+        if let Some(state) = state {
+            *state.suppress_crash.lock() = true;
+            state.cancel.cancel();
+            // 整个进程组 TERM → 等待 → KILL，同步等到结束：调用方返回时进程确实
+            // 已退出（优雅关闭依赖这一点，不能再丢给后台任务）。旧实现只能对
+            // `process.take()` 发信号，而 wait 任务启动时就把它 take 空了——
+            // 真正起作用的只有 stdin EOF，长回合中的进程根本停不下来。
+            match &state.control {
+                Some(control) => {
+                    if let Err(e) = control.terminate(force, std::time::Duration::from_secs(3)).await {
+                        tracing::warn!(session = %session.id, error = %e, "Failed to terminate session process group");
                     }
                 }
-                // Only remove lock file if the session hasn't been restored
-                Self::remove_claude_session_lock(&session_id);
-            });
+                None => {
+                    if let Some(mut p) = state.process.lock().await.take() {
+                        if let Err(e) = p.kill().await {
+                            tracing::warn!(session = %session.id, error = %e, "Failed to kill session process");
+                        }
+                    }
+                }
+            }
+            state.alive.store(false, std::sync::atomic::Ordering::Release);
+            // Only remove lock file if the session hasn't been restored
+            Self::remove_claude_session_lock(&session.id.0);
         }
 
         Ok(())
     }
 
+    /// 进程是否仍在运行。以 wait 任务的退出回执为准（spawn 置 true，wait 返回
+    /// 置 false）；此前看 process 槽位，但 wait 任务一启动就把它 take 空了，
+    /// 对活着的 claude 会话恒为 false，restore 守卫因此误判成"进程已死"。
     fn has_process(&self, session_id: &SessionId) -> bool {
-        let sessions = self.sessions.lock();
-        if let Some(state) = sessions.get(session_id) {
-            // Check if we still have a process handle (not yet killed/exited)
-            state.process.try_lock().map(|p| p.is_some()).unwrap_or(false)
-        } else {
-            false
-        }
+        self.sessions
+            .lock()
+            .get(session_id)
+            .is_some_and(|state| state.alive.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn suppress_crash_report(&self, session_id: &SessionId) {
@@ -1091,19 +1103,22 @@ impl ClaudeAdapter {
             ts: AgentEvent::now(),
         });
 
-        // Kill existing process if present
+        // Kill existing process if present（整组立即 KILL：热切换前旧进程不能多活一秒，
+        // 否则新旧两个进程会同时往同一份会话历史里写）
         let existing_state = self.sessions.lock().remove(&session_id);
         if let Some(state) = existing_state {
             *state.suppress_crash.lock() = true;
             state.cancel.cancel();
-            let mut process_guard = state.process.lock().await;
-            if let Some(mut p) = process_guard.take() {
+            if let Some(control) = &state.control {
+                let _ = control.terminate(true, std::time::Duration::ZERO).await;
+            } else if let Some(mut p) = state.process.lock().await.take() {
                 let _ = p.kill().await;
             }
+            state.alive.store(false, std::sync::atomic::Ordering::Release);
         }
 
         let wd = working_dir.as_deref();
-        let (process, stdout, stdin, pid, stderr_tail) = Self::spawn_claude_process(
+        let (process, stdout, stdin, pid, stderr_tail, control) = Self::spawn_claude_process(
             config,
             ctx,
             Some(claude_session_id),
@@ -1122,7 +1137,8 @@ impl ClaudeAdapter {
 
         let process_arc = std::sync::Arc::new(TokioMutex::new(Some(process)));
         let suppress = std::sync::Arc::new(parking_lot::Mutex::new(false));
-        Self::spawn_wait_task(process_arc.clone(), self.event_bus.clone(), session_id.clone(), "(resumed)", stderr_tail.clone(), tx.clone(), suppress.clone());
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        Self::spawn_wait_task(process_arc.clone(), self.event_bus.clone(), session_id.clone(), "(resumed)", stderr_tail.clone(), tx.clone(), suppress.clone(), alive.clone());
 
         let state = ClaudeSessionState {
             tx,
@@ -1133,6 +1149,8 @@ impl ClaudeAdapter {
             process: process_arc,
             pending_control,
             suppress_crash: suppress,
+            control,
+            alive,
         };
         self.sessions.lock().insert(session_id.clone(), state);
 
@@ -1166,7 +1184,7 @@ impl ClaudeAdapter {
         });
 
         let wd = working_dir.as_deref();
-        let (process, stdout, stdin, pid, stderr_tail) = Self::spawn_claude_process(
+        let (process, stdout, stdin, pid, stderr_tail, control) = Self::spawn_claude_process(
             config,
             ctx,
             Some(claude_session_id),
@@ -1185,7 +1203,8 @@ impl ClaudeAdapter {
 
         let process_arc = std::sync::Arc::new(TokioMutex::new(Some(process)));
         let suppress = std::sync::Arc::new(parking_lot::Mutex::new(false));
-        Self::spawn_wait_task(process_arc.clone(), self.event_bus.clone(), session_id.clone(), "(restored)", stderr_tail.clone(), tx.clone(), suppress.clone());
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        Self::spawn_wait_task(process_arc.clone(), self.event_bus.clone(), session_id.clone(), "(restored)", stderr_tail.clone(), tx.clone(), suppress.clone(), alive.clone());
 
         let state = ClaudeSessionState {
             tx,
@@ -1196,6 +1215,8 @@ impl ClaudeAdapter {
             process: process_arc,
             pending_control,
             suppress_crash: suppress,
+            control,
+            alive,
         };
         self.sessions.lock().insert(session_id.clone(), state);
 
@@ -1546,6 +1567,10 @@ struct ClaudeSessionState {
     pending_control: std::sync::Arc<parking_lot::Mutex<Option<PendingControl>>>,
     /// 平台主动杀进程前置位，wait 任务看到后不再上报崩溃（自杀 ≠ 崩溃）
     suppress_crash: std::sync::Arc<parking_lot::Mutex<bool>>,
+    /// 进程组控制句柄：wait 任务 take() 走 process 后仍可向进程组发信号
+    control: Option<ProcessControl>,
+    /// 进程存活回执：spawn 置 true，wait 任务收到退出后置 false（has_process 依据）
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]

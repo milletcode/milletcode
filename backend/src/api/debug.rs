@@ -1,4 +1,8 @@
-use axum::{Json, extract::{Path, Query, State}};
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,6 +13,10 @@ use std::time::{Duration, Instant};
 use crate::AppState;
 use crate::auth::is_debug_mode;
 use crate::db::SessionRecord;
+use crate::runtime::{
+    RemoteKillVerdict, local_process_cmdline_contains, parse_remote_kill_output, remote_kill_pid_script,
+    terminate_local_pid_and_wait,
+};
 
 /// Helper to check debug mode from headers
 fn is_debug_mode_from_headers(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
@@ -126,8 +134,9 @@ pub async fn get_log_tail(
 }
 
 #[derive(Serialize)]
-pub struct ClaudeSession {
+pub struct AgentProcess {
     pub pid: String,
+    /// claude 的 `--session-id` / `--resume` 值；其他 agent 为空串
     pub session_uuid: String,
     /// "local" or the remote hostname the process was found on
     pub host: String,
@@ -135,10 +144,13 @@ pub struct ClaudeSession {
     pub org: String,
     /// Project name (may contain '/'), "?" if unattributed
     pub project: String,
+    /// 归属到的 agent 名；未归属时为进程类型（claude / codex / smartcode）
     pub agent: String,
     /// Session env name (last segment of the composite session key)
     pub session: String,
     pub command: String,
+    /// 进程类型：claude / codex / smartcode（结束进程时作为命令行核对词）
+    pub kind: String,
 }
 
 /// Server-side throttle cache for one remote host's `ps` output.
@@ -198,11 +210,28 @@ fn get_session_info(state: &AppState, key: &str) -> Option<(String, String)> {
 struct RawProcess {
     pid: String,
     command: String,
+    kind: &'static str,
 }
 
-/// Parse one `ps auwx` line into a milletcode-managed claude process.
-/// Returns None for non-claude lines, claude invocations without
-/// stream-json, or malformed output.
+/// 从 ps 命令行判断 agent 类型。smartcode 先判：它的命令行没有专属 flag，
+/// 只有可执行文件名；codex 以 `app-server` 子命令为准（整词匹配，排除 `xxxapp-server`）；
+/// claude 沿用 `stream-json`。返回值同时用作远程 kill 脚本的命令行核对词。
+fn agent_kind_of(command: &str) -> Option<&'static str> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    if tokens.iter().any(|t| t.rsplit('/').next() == Some("smartcode")) && tokens.contains(&"console") {
+        return Some("smartcode");
+    }
+    if tokens.contains(&"app-server") && command.contains("codex") {
+        return Some("codex");
+    }
+    if command.contains("stream-json") && command.contains("claude") {
+        return Some("claude");
+    }
+    None
+}
+
+/// Parse one `ps auwx` line into a milletcode-managed agent process.
+/// Returns None for lines that are not one of the known agents or malformed output.
 fn parse_ps_line(line: &str) -> Option<RawProcess> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -219,10 +248,8 @@ fn parse_ps_line(line: &str) -> Option<RawProcess> {
         parts.next()?;
     }
     let command = parts.collect::<Vec<_>>().join(" ");
-    if !command.contains("stream-json") {
-        return None;
-    }
-    Some(RawProcess { pid, command })
+    let kind = agent_kind_of(&command)?;
+    Some(RawProcess { pid, command, kind })
 }
 
 /// Attribution fields derived from a stored session record.
@@ -266,13 +293,19 @@ fn build_uuid_index(state: &AppState) -> HashMap<String, Attribution> {
     index
 }
 
+/// 只有 claude 的 `--session-id` / `--resume` 是可以归属到会话记录的 UUID；
+/// codex / smartcode 的 `--resume` 是文件路径，不参与归属。
 fn entry_from_line(
     line: &str,
     host: &str,
     index: &HashMap<String, Attribution>,
-) -> Option<ClaudeSession> {
+) -> Option<AgentProcess> {
     let raw = parse_ps_line(line)?;
-    let session_uuid = extract_session_uuid(&raw.command)?;
+    let session_uuid = if raw.kind == "claude" {
+        extract_session_uuid(&raw.command).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let attr = index
         .get(&session_uuid)
         .cloned()
@@ -282,15 +315,16 @@ fn entry_from_line(
             agent: String::new(),
             session: String::new(),
         });
-    Some(ClaudeSession {
+    Some(AgentProcess {
         pid: raw.pid,
         session_uuid,
         host: host.to_string(),
         org: attr.org,
         project: attr.project,
-        agent: attr.agent,
+        agent: if attr.agent.is_empty() { raw.kind.to_string() } else { attr.agent },
         session: attr.session,
         command: raw.command,
+        kind: raw.kind.to_string(),
     })
 }
 
@@ -321,14 +355,15 @@ fn remote_hosts(state: &AppState) -> Vec<RemoteHost> {
 }
 
 /// Shared ps filter chain; `extra_exclude` is inserted before the final
-/// claude grep (local uses it to hide the console's own process).
+/// agent grep (local uses it to hide the console's own process). The final
+/// grep is deliberately loose — `parse_ps_line` decides what really counts.
 fn ps_filter_chain(extra_exclude: Option<&str>) -> String {
     let mut cmd =
         "ps auwx | grep -v grep | grep -v '\\.claude' | grep -v node_modules".to_string();
     if let Some(extra) = extra_exclude {
         cmd.push_str(&format!(" | grep -v '{}'", extra));
     }
-    cmd.push_str(" | grep claude || true");
+    cmd.push_str(" | grep -E 'claude|codex|smartcode' || true");
     cmd
 }
 
@@ -369,7 +404,7 @@ pub async fn ps(
     }
 
     let uuid_index = build_uuid_index(&state);
-    let mut entries: Vec<ClaudeSession> = Vec::new();
+    let mut entries: Vec<AgentProcess> = Vec::new();
     let mut raw_sections: Vec<String> = Vec::new();
 
     // Local processes: fresh scan on every call.
@@ -467,6 +502,165 @@ pub async fn ps(
         "entries": entries,
         "raw": raw_sections.join("\n\n"),
     }))
+}
+
+/// 结束进程：TERM → 等这么久 → KILL
+const KILL_GRACE: Duration = Duration::from_secs(3);
+/// 远程结束进程的 ssh 往返预算（握手 + KILL_GRACE + 余量）
+const REMOTE_KILL_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Deserialize)]
+pub struct KillRequest {
+    /// "local" 或发现路径里配置过的 ssh 主机
+    pub host: String,
+    pub pid: u32,
+    /// 连同整个进程组一起结束
+    #[serde(default)]
+    pub group: bool,
+    /// 列表项的 `kind`（claude / codex / smartcode）：用来核对 pid 的命令行，pid 被复用时拒杀
+    pub agent_tag: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct KillResponse {
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// pid 必须大于 1；host 只能是本机（返回 None）或发现路径里配置过的 ssh 主机（返回其配置）
+fn validate_kill_target<'a>(
+    host: &str,
+    pid: u32,
+    hosts: &'a [RemoteHost],
+) -> Result<Option<&'a RemoteHost>, String> {
+    if pid <= 1 {
+        return Err(format!("refusing to kill pid {pid}"));
+    }
+    if host == "local" {
+        return Ok(None);
+    }
+    hosts
+        .iter()
+        .find(|h| h.hostname == host)
+        .map(Some)
+        .ok_or_else(|| format!("host {host:?} is not a configured ssh host"))
+}
+
+/// 本地拒杀项：后端自身、与后端同组的进程组成员、命令行已不含 agent 标识的 pid（已被复用）
+fn local_kill_refusal(pid: u32, group: bool, agent_tag: &str) -> Option<String> {
+    if pid == std::process::id() {
+        return Some(format!("refusing to kill the console itself (pid {pid})"));
+    }
+    if group
+        && nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid as i32)))
+            .is_ok_and(|pgid| pgid == nix::unistd::getpgrp())
+    {
+        return Some(format!("refusing to kill the console's own process group (pid {pid})"));
+    }
+    if !agent_tag.is_empty() && !local_process_cmdline_contains(pid, agent_tag) {
+        return Some(format!("pid {pid} does not look like a {agent_tag} process (pid reused?)"));
+    }
+    None
+}
+
+fn kill_detail(verdict: RemoteKillVerdict) -> (bool, String) {
+    match verdict {
+        RemoteKillVerdict::Killed(d) | RemoteKillVerdict::Gone(d) => (true, d),
+        RemoteKillVerdict::Stale(d) => (false, format!("pid reused by another process: {d}")),
+        RemoteKillVerdict::NoPid(d) => (false, format!("no pid file: {d}")),
+        RemoteKillVerdict::NotDone(d) => (false, d),
+        RemoteKillVerdict::Unknown => (false, "unrecognized kill script output".to_string()),
+    }
+}
+
+/// ssh 到远端执行按 pid 回收的脚本（与 ps 列表同一套 ssh 参数）
+fn run_remote_kill(hostname: &str, ssh_config_path: &str, pid: u32, agent_tag: &str) -> std::io::Result<String> {
+    let mut args = crate::projects::discovery::build_ssh_args(hostname, ssh_config_path);
+    args.push(remote_kill_pid_script(pid, agent_tag, false, KILL_GRACE));
+    let output = std::process::Command::new("ssh").args(&args).output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "ssh {}: {}",
+            hostname,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// 结束一个 agent 进程（调试面板「结束进程」）。仅调试模式可用，否则 403。
+/// 每次调用记一条 warn 审计日志：操作者、主机、pid、是否整组、结果。
+pub async fn kill_ps(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<KillRequest>,
+) -> (StatusCode, Json<KillResponse>) {
+    if !is_debug_mode_from_headers(&state, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(KillResponse { ok: false, detail: "debug mode only".to_string() }),
+        );
+    }
+    let operator = headers
+        .get("X-Auth-User")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let hosts = remote_hosts(&state);
+    let agent_tag = req.agent_tag.clone().unwrap_or_default();
+
+    let (ok, detail) = match validate_kill_target(&req.host, req.pid, &hosts) {
+        Err(reason) => (false, reason),
+        Ok(None) => match local_kill_refusal(req.pid, req.group, &agent_tag) {
+            Some(reason) => (false, reason),
+            None if matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(req.pid as i32), None),
+                Err(nix::errno::Errno::ESRCH)
+            ) =>
+            {
+                (true, format!("local pid {} already gone", req.pid))
+            }
+            None => {
+                let gone = terminate_local_pid_and_wait(req.pid, KILL_GRACE, false, req.group).await;
+                if gone {
+                    (true, format!("local pid {} terminated", req.pid))
+                } else {
+                    (false, format!("local pid {} still alive after SIGKILL", req.pid))
+                }
+            }
+        },
+        Ok(Some(host)) => {
+            let hostname = host.hostname.clone();
+            let ssh_config = host.ssh_config_path.clone();
+            let pid = req.pid;
+            let tag = agent_tag.clone();
+            let result = tokio::time::timeout(
+                REMOTE_KILL_TIMEOUT,
+                tokio::task::spawn_blocking(move || run_remote_kill(&hostname, &ssh_config, pid, &tag)),
+            )
+            .await;
+            match result {
+                Ok(Ok(Ok(output))) => kill_detail(parse_remote_kill_output(&output)),
+                Ok(Ok(Err(e))) => (false, e.to_string()),
+                Ok(Err(e)) => (false, format!("kill task failed: {e}")),
+                Err(_) => (
+                    false,
+                    format!("ssh {} timed out after {}s", req.host, REMOTE_KILL_TIMEOUT.as_secs()),
+                ),
+            }
+        }
+    };
+
+    tracing::warn!(
+        host = %req.host,
+        pid = req.pid,
+        group = req.group,
+        ok,
+        detail = %detail,
+        operator = %operator,
+        "Debug kill: agent process kill requested"
+    );
+    (StatusCode::OK, Json(KillResponse { ok, detail }))
 }
 
 #[derive(Serialize)]
@@ -690,8 +884,32 @@ mod tests {
     }
 
     #[test]
-    fn parse_ps_line_rejects_non_stream_json() {
+    fn parse_ps_line_keeps_only_known_agents() {
+        // claude 必须带 stream-json（排除 `vim claude.md` 这类命令行）
         assert!(parse_ps_line(&ps_line("claude --session-id abc")).is_none());
+        assert!(parse_ps_line(&ps_line("vim claude.md")).is_none());
+        let claude = parse_ps_line(&ps_line("/usr/local/bin/claude --session-id abc --input-format stream-json")).unwrap();
+        assert_eq!(claude.kind, "claude");
+
+        // codex 以整词 app-server 为准
+        let codex = parse_ps_line(&ps_line("codex app-server --enable default_mode_request_user_input")).unwrap();
+        assert_eq!(codex.kind, "codex");
+        assert!(parse_ps_line(&ps_line("node myapp-server --port 8080")).is_none());
+
+        // smartcode 只能靠可执行文件名：npm 安装时 argv[0] 是 node
+        let smart = parse_ps_line(&ps_line(
+            "node /Users/x/.nvm/versions/node/v22/bin/smartcode console --resume /tmp/s.jsonl --permission-mode workspace-write",
+        ))
+        .unwrap();
+        assert_eq!(smart.kind, "smartcode");
+        assert!(parse_ps_line(&ps_line("/opt/smartcode/bin/smartcode serve")).is_none());
+
+        // 项目路径里带 claude 字样的 smartcode 不能误判成 claude
+        let tricky = parse_ps_line(&ps_line(
+            "/opt/smartcode/bin/smartcode console --resume /Users/x/claude-tools/s.jsonl --permission-mode workspace-write",
+        ))
+        .unwrap();
+        assert_eq!(tricky.kind, "smartcode");
     }
 
     #[test]
@@ -764,6 +982,30 @@ mod tests {
         let e = entry_from_line(&orphan, "local", &index).unwrap();
         assert_eq!(e.org, "?");
         assert_eq!(e.project, "?");
+        assert_eq!(e.kind, "claude");
+
+        // 非 claude 进程没有 UUID 可归属，但仍要列出来（结束进程靠 pid）
+        let codex = ps_line("codex app-server --enable default_mode_request_user_input");
+        let e = entry_from_line(&codex, "remote1", &index).unwrap();
+        assert_eq!(e.session_uuid, "");
+        assert_eq!(e.org, "?");
+        assert_eq!(e.agent, "codex");
+        assert_eq!(e.kind, "codex");
+    }
+
+    #[test]
+    fn validate_kill_target_accepts_local_and_configured_hosts_only() {
+        let hosts = vec![RemoteHost {
+            hostname: "m4-02".to_string(),
+            ssh_config_path: String::new(),
+        }];
+        assert!(matches!(validate_kill_target("local", 100, &hosts), Ok(None)));
+        assert!(matches!(validate_kill_target("m4-02", 100, &hosts), Ok(Some(_))));
+        assert!(validate_kill_target("unknown-host", 100, &hosts).is_err());
+        assert!(validate_kill_target("local", 0, &hosts).is_err());
+        assert!(validate_kill_target("local", 1, &hosts).is_err());
+        // 空 host 不等于 local
+        assert!(validate_kill_target("", 100, &hosts).is_err());
     }
 
     #[test]
@@ -789,6 +1031,26 @@ mod tests {
         assert!(local.contains("grep -v 'target/debug/agent-console'"));
         let remote = ps_filter_chain(None);
         assert!(!remote.contains("agent-console"));
-        assert!(remote.ends_with("grep claude || true"));
+        assert!(remote.ends_with("grep -E 'claude|codex|smartcode' || true"));
+    }
+
+    #[test]
+    fn local_kill_refusal_protects_console_and_rejects_reused_pid() {
+        let own = std::process::id();
+        assert!(local_kill_refusal(own, false, "claude").is_some());
+
+        // 普通子进程（与本测试进程同组）
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(100));
+        // 命令行不含 agent 标识 → 视为 pid 已被复用，拒杀
+        assert!(local_kill_refusal(pid, false, "claude").is_some());
+        assert!(local_kill_refusal(pid, false, "sleep").is_none());
+        // 不带标识时跳过命令行核对
+        assert!(local_kill_refusal(pid, false, "").is_none());
+        // 整组模式会波及后端自己所在的组 → 拒杀
+        assert!(local_kill_refusal(pid, true, "sleep").is_some());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

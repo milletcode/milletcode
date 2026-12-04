@@ -132,6 +132,13 @@ enum ServerMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         base_url: Option<String>,
     },
+    /// 连接配额已满的告别帧：先发本帧再 close。以前这里回的是裸 429，
+    /// 浏览器 WS 拿不到状态码，用户只能看到没头没脑的连接错误。
+    ConnectionRejected {
+        reason: String,
+        max: usize,
+        message: String,
+    },
 }
 
 /// New per-project WS handler: /ws/{org}/{project}/{agent_id}
@@ -155,9 +162,12 @@ pub async fn ws_handler(
         state.session_manager.remember_ws_origin(&project_key.0, origin);
     }
 
-    // Enforce max_total_sessions (unique project keys across the system)
+    // Enforce max_total_sessions (unique project keys across the system).
+    // 配额满不再回裸 429（浏览器 WS 读不到状态码，只能显示没头没脑的连接
+    // 错误），改为照常升级，由 send_rejected_and_close 先发结构化帧再关；
+    // 被拒连接不占 registry 名额。
     let max_total = state.config_manager.config().project.sessions.max_total_sessions();
-    {
+    let rejected_max = {
         let mut registry = state.ws_registry.lock();
         // Lazy cleanup: drop keys with no live connections
         registry.retain(|_, count| *count > 0);
@@ -168,18 +178,23 @@ pub async fn ws_handler(
                 max = max_total,
                 "WS: rejected, max total sessions reached"
             );
-            return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+            Some(max_total)
+        } else {
+            *registry.entry(project_key.clone()).or_insert(0) += 1;
+            None
         }
-        *registry.entry(project_key.clone()).or_insert(0) += 1;
-    }
-
-    tracing::info!(key = %project_key, "WS: new connection");
+    };
 
     let state_for_ws = state.clone();
     let state_for_cleanup = state.clone();
     let key_for_ws = project_key.clone();
     let key_for_cleanup = project_key.clone();
     ws.on_upgrade(move |socket| async move {
+        if let Some(max) = rejected_max {
+            send_rejected_and_close(socket, max).await;
+            return;
+        }
+        tracing::info!(key = %key_for_ws, "WS: new connection");
         handle_ws(socket, state_for_ws, key_for_ws).await;
         // Decrement ref count on close
         let mut registry = state_for_cleanup.ws_registry.lock();
@@ -190,6 +205,34 @@ pub async fn ws_handler(
             }
         }
     })
+}
+
+/// The goodbye frame for an admission-rejected connection. Extracted from the
+/// I/O path so tests can pin the wire format and the wording.
+fn rejected_frame(max: usize) -> ServerMessage {
+    ServerMessage::ConnectionRejected {
+        reason: "max_total_sessions".to_string(),
+        max,
+        message: format!(
+            "Connection limit reached ({max} project pages connected). Close other project pages and retry, or raise [project.sessions] max_total_sessions in the server config."
+        ),
+    }
+}
+
+/// Admission-rejected connection: deliver one structured frame so the client
+/// can tell "quota full" apart from a network error, then close (1013 Try
+/// Again Later — the situation clears as soon as another page disconnects).
+async fn send_rejected_and_close(socket: WebSocket, max: usize) {
+    let (mut tx, _rx) = socket.split();
+    if let Ok(json) = serde_json::to_string(&rejected_frame(max)) {
+        let _ = tx.send(Message::Text(json.into())).await;
+    }
+    let _ = tx
+        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: 1013,
+            reason: "max_total_sessions".into(),
+        })))
+        .await;
 }
 
 /// Check whether a composite key belongs to this connection's project+agent_id scope.
@@ -556,5 +599,14 @@ mod tests {
         let key3 = ProjectKey::new("org", "project", "different-agent");
         assert_eq!(key1, key2);
         assert_ne!(key1, key3);
+    }
+
+    #[test]
+    fn connection_rejected_frame_serializes_with_tag_and_limit() {
+        let json = serde_json::to_string(&rejected_frame(2)).unwrap();
+        assert!(json.contains("\"type\":\"connection_rejected\""), "{json}");
+        assert!(json.contains("\"reason\":\"max_total_sessions\""), "{json}");
+        assert!(json.contains("\"max\":2"), "{json}");
+        assert!(json.contains("Connection limit reached (2 project pages"), "{json}");
     }
 }

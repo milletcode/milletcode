@@ -198,7 +198,7 @@ Multica：   Multica Server → WebSocket → 工作机器上的 Multica daemon 
 macOS / Linux，无需预装任何开发环境：
 
 ```bash
-curl -sfL https://milletcode.com/install.sh | sh -
+curl -sfL https://milletcode.com/install.sh | sh
 ```
 
 脚本会下载对应平台的预编译二进制并完成全部初始化：
@@ -206,9 +206,31 @@ curl -sfL https://milletcode.com/install.sh | sh -
 1. 安装到 `/usr/local/bin/milletcode`（`MILLETCODE_BIN_DIR` 可改，需要时通过 sudo）；
 2. 创建工作区 `~/Codes/milletcode-workspace`，生成 `~/.milletcode/config.toml`——登录账号与密码均为随机生成（已有配置不会被覆盖）；
 3. 注册系统服务（macOS LaunchAgent / Linux systemd，服务名 `milletcode`），设为开机自启并立即启动；
-4. **安装输出的最后一行是随机生成的登录凭据**，请妥善保存。
+4. **安装输出的最后一行是随机生成的登录凭据**，请妥善保存（已有配置时不再打印，凭据在 `~/.milletcode/config.toml` 的 `[auth.plain]` 段）。
 
-浏览器打开 <http://127.0.0.1:9527> 登录。脚本安装的实例监听 9527，与开发实例（3030）互不冲突，可在同一台机器并存。常用变量：钉住版本 `MILLETCODE_VERSION=vX.Y.Z`、只绑本机 `MILLETCODE_HOST=127.0.0.1`，完整列表见 `sh install.sh --help`。升级：重新执行同一条命令。
+安装成功时，输出以这几行收尾：
+
+```text
+[INFO] Installation complete: milletcode v0.12.0 (darwin-aarch64)
+[INFO] Workspace: ~/Codes/milletcode-workspace
+[INFO] Config: ~/.milletcode/config.toml
+[INFO] Service is running (service name: milletcode, port 9527)
+[INFO] Open http://127.0.0.1:9527 and sign in. Manage the service:
+         launchctl load|unload ~/Library/LaunchAgents/com.milletcode.milletcode.plist
+         Logs: ~/.milletcode/logs/milletcode.log
+Upgrade: re-run this installer (same one-liner).
+Docs: https://github.com/milletcode/milletcode#readme
+
+[INFO] Login credentials: user-3f2a / 9c81b4e2
+```
+
+浏览器打开 <http://127.0.0.1:9527>，用上面的账号密码登录。之后的日常操作：
+
+- **升级**：重新执行同一条安装命令。
+- **启停服务**：macOS 执行 `launchctl unload|load ~/Library/LaunchAgents/com.milletcode.milletcode.plist`；Linux 执行 `sudo systemctl start|stop|status milletcode`。
+- **常用变量**：钉住版本 `curl -sfL https://milletcode.com/install.sh | MILLETCODE_VERSION=vX.Y.Z sh`；只绑本机把变量换成 `MILLETCODE_HOST=127.0.0.1`；更换端口用 `MILLETCODE_PORT`。变量要写在 `sh` 前面（写在 `curl` 前面不生效），完整列表见 `sh install.sh --help`。
+
+脚本安装的实例监听 9527，与开发实例（3030）互不冲突，可以在同一台机器并存。Linux 上输出里的服务命令是 `systemctl`，日志用 `journalctl -u milletcode -f` 查看。
 
 ### Docker
 
@@ -223,35 +245,15 @@ docker run -d --name milletcode -p 3030:3030 \
 
 容器以 `coder` 用户运行：会话等数据落在 `/config` 卷，配置文件按 subPath 挂载到 `/home/coder/.milletcode/config.toml`（先按[配置](#配置)一节写好 `auth.mode` 再启动）。
 
-### 从源码构建（开发）
+### 从源码构建与二次开发
 
-需要准备：Rust 1.75+、Node.js 18+ 与 npm、Git 和基础编译工具、已安装并完成登录的智能体 CLI（如 Claude Code）；接入远程项目还需要可用的 SSH 密钥登录环境。
+修改代码或参与贡献需要 Rust（stable）、Node.js 20+ 和 Git。完整的 `make` 工作流（依赖检查、初始化配置、开发模式、构建、注册系统服务）见 [CONTRIBUTING.md](CONTRIBUTING.md)，架构、配置项与 API 细节见[开发者指南](docs/developer-guide.md)。
 
-```bash
-git clone https://github.com/milletcode/milletcode.git
-cd milletcode
-make init
-```
-
-`make init` 会一次性完成依赖检查、配置初始化、构建安装和系统服务注册，并生成 `~/.milletcode/config.toml`（含随机登录账号、密码和初始工作目录）。Linux 上使用 systemd 管理服务，macOS 上使用 LaunchAgent。修改配置后执行：
-
-```bash
-make service-restart
-```
-
-本机使用时，浏览器访问 <http://127.0.0.1:3030>；服务器部署时替换为对应 IP 或域名。参与开发（本地启动、测试、提交规范）请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
-
-### 开发模式
-
-```bash
-make dev
-```
-
-后端运行在 `127.0.0.1:3030`，前端开发服务器运行在 `:5180`。
+开发实例监听 3030（前端开发服务器 5180），与一键安装的 9527 实例可以在同一台机器并存。
 
 ## 配置
 
-`~/.milletcode/config.toml` 在首次启动时生成。`auth.mode` 为必填——未设置前服务拒绝启动。最小配置示例：
+`~/.milletcode/config.toml` 由一键安装脚本生成，登录账号与密码均为随机；从源码运行时，该文件在首次启动时自动生成。`auth.mode` 为必填——未设置前服务拒绝启动。最小配置示例：
 
 ```toml
 [auth]
@@ -319,7 +321,7 @@ remote_mode = "ssh"
 claude = "/home/dev/.local/bin/claude"   # 远程主机上的 CLI 路径
 ```
 
-保存后执行 `make service-restart`，重新扫描项目即可。创建会话后，智能体直接在远程主机上运行，文件查看和下载通过 SFTP 完成，SSH 私钥始终保留在控制端，不会下发到浏览器。
+保存后重启服务（macOS：`launchctl unload` 后再 `launchctl load ~/Library/LaunchAgents/com.milletcode.milletcode.plist`；Linux：`sudo systemctl restart milletcode`），重新扫描项目即可。创建会话后，智能体直接在远程主机上运行，文件查看和下载通过 SFTP 完成，SSH 私钥始终保留在控制端，不会下发到浏览器。
 
 字段完整说明见使用手册：[多环境 Claude 配置](docs/user-manual/zh-CN/multi-agent-claude.md) 与 [远程目录](docs/user-manual/zh-CN/remote-directories.md)。
 
@@ -343,14 +345,14 @@ claude = "/home/dev/.local/bin/claude"   # 远程主机上的 CLI 路径
 ```bash
 # 查询项目
 curl -H "Authorization: Bearer $MILLETCODE_TOKEN" \
-  http://127.0.0.1:3030/api/projects
+  http://127.0.0.1:9527/api/projects
 
 # 向已有会话追加任务
 curl -X POST \
   -H "Authorization: Bearer $MILLETCODE_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"content":"运行测试并总结失败原因"}' \
-  http://127.0.0.1:3030/api/sessions/default/order-service/claude-code/default/message
+  http://127.0.0.1:9527/api/sessions/default/order-service/claude-code/default/message
 ```
 
 完整的 REST/WebSocket 参考见 [docs/developer-guide.md](docs/developer-guide.md)。对于已经拥有研发门户或 CI 系统的团队，可以把 Milletcode 作为智能体执行与会话管理层，而不必更换原有工作入口。
@@ -359,7 +361,7 @@ curl -X POST \
 
 Milletcode 管理的不只是聊天记录，还包括真实项目、终端和远程主机，因此部署时需要明确安全边界。建议至少做到：
 
-- **不要将 3030 端口直接暴露到公网。** 可以只绑定 `127.0.0.1`，再通过 Nginx 或 Caddy 配置 TLS 反向代理，也可以使用防火墙限制来源 IP。
+- **不要将服务端口（一键安装默认 9527）直接暴露到公网。** 可以在安装时加 `MILLETCODE_HOST=127.0.0.1` 只绑定本机，再通过 Nginx 或 Caddy 配置 TLS 反向代理，也可以使用防火墙限制来源 IP。
 - **默认保留人工审批。** 不要因为追求自动化而随意开启 `auto_approve`。
 - **只接入自己拥有且信任的主机。** 远程目录意味着智能体可以在目标主机上执行命令。
 - **谨慎使用 Alpha 功能。** 终端直连相当于把目标环境的 Shell 暴露给工作台使用者；端口转发则会扩大远程服务的可访问范围。

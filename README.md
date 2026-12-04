@@ -199,7 +199,7 @@ Multica:    Multica Server → WebSocket → Multica daemon on work machines →
 macOS / Linux, no development tooling required:
 
 ```bash
-curl -sfL https://milletcode.com/install.sh | sh -
+curl -sfL https://milletcode.com/install.sh | sh
 ```
 
 The installer downloads the prebuilt binary for your platform and sets everything up:
@@ -207,9 +207,31 @@ The installer downloads the prebuilt binary for your platform and sets everythin
 1. Installs to `/usr/local/bin/milletcode` (`MILLETCODE_BIN_DIR` to override; sudo only when needed);
 2. Creates the workspace `~/Codes/milletcode-workspace` and generates `~/.milletcode/config.toml` with a **random login and password** (an existing config is never touched);
 3. Registers a system service (launchd on macOS / systemd on Linux, service name `milletcode`), enabled at boot and started immediately;
-4. **The last line of the installer output is your randomly generated login credentials** — save it.
+4. **The last line of the installer output is your randomly generated login credentials** — save it (not printed when a config already exists; the credentials live in `[auth.plain]` of `~/.milletcode/config.toml`).
 
-Open <http://127.0.0.1:9527> and sign in. Script-installed instances listen on 9527, which never clashes with dev instances (3030), so both can coexist on one machine. Useful variables: pin a version with `MILLETCODE_VERSION=vX.Y.Z`, bind locally only with `MILLETCODE_HOST=127.0.0.1`; see `sh install.sh --help` for the full list. Upgrade: re-run the same one-liner.
+A successful install ends with:
+
+```text
+[INFO] Installation complete: milletcode v0.12.0 (darwin-aarch64)
+[INFO] Workspace: ~/Codes/milletcode-workspace
+[INFO] Config: ~/.milletcode/config.toml
+[INFO] Service is running (service name: milletcode, port 9527)
+[INFO] Open http://127.0.0.1:9527 and sign in. Manage the service:
+         launchctl load|unload ~/Library/LaunchAgents/com.milletcode.milletcode.plist
+         Logs: ~/.milletcode/logs/milletcode.log
+Upgrade: re-run this installer (same one-liner).
+Docs: https://github.com/milletcode/milletcode#readme
+
+[INFO] Login credentials: user-3f2a / 9c81b4e2
+```
+
+Open <http://127.0.0.1:9527> and sign in with the credentials above. Day to day:
+
+- **Upgrade**: re-run the same one-liner.
+- **Start / stop the service**: `launchctl unload|load ~/Library/LaunchAgents/com.milletcode.milletcode.plist` on macOS; `sudo systemctl start|stop|status milletcode` on Linux.
+- **Useful variables**: pin a version with `curl -sfL https://milletcode.com/install.sh | MILLETCODE_VERSION=vX.Y.Z sh`; use `MILLETCODE_HOST=127.0.0.1` to bind locally only and `MILLETCODE_PORT` to change the port. The variable goes in front of `sh` (in front of `curl` it has no effect); see `sh install.sh --help` for the full list.
+
+Script-installed instances listen on 9527, which never clashes with dev instances (3030), so both can coexist on one machine. On Linux the service lines in the output read `systemctl`, and logs go to `journalctl -u milletcode -f`.
 
 ### Docker
 
@@ -224,35 +246,15 @@ docker run -d --name milletcode -p 3030:3030 \
 
 The container runs as the `coder` user: session data lives in the `/config` volume, and the config file is mounted (subPath) at `/home/coder/.milletcode/config.toml` — set `auth.mode` (see [Configuration](#configuration)) before starting.
 
-### Build from source (development)
+### Build from source
 
-You need: Rust 1.75+, Node.js 18+ with npm, Git and build tooling, plus an installed and logged-in agent CLI (e.g. Claude Code). SSH key access is required for remote projects.
+Building and hacking on the codebase requires Rust (stable), Node.js 20+ and Git. The full `make` workflow (dependency check, config init, dev mode, build, system service) is in [CONTRIBUTING.md](CONTRIBUTING.md); architecture, configuration options and API details are in the [developer guide](docs/developer-guide.md).
 
-```bash
-git clone https://github.com/milletcode/milletcode.git
-cd milletcode
-make init
-```
-
-`make init` runs dependency checks, config initialization, build & install, and system service registration in one pass, generating `~/.milletcode/config.toml` with a random login and password and an initial workspace. Linux uses systemd; macOS uses LaunchAgent. After editing the config:
-
-```bash
-make service-restart
-```
-
-For local use, open <http://127.0.0.1:3030>; for server deployments, substitute the IP or domain. To participate in development (local setup, tests, commit conventions), read [CONTRIBUTING.md](CONTRIBUTING.md).
-
-### Development mode
-
-```bash
-make dev
-```
-
-The backend runs on `127.0.0.1:3030`, the frontend dev server on `:5180`.
+A development instance listens on 3030 (frontend dev server on 5180) and coexists with a one-line-installed instance on 9527.
 
 ## Configuration
 
-`~/.milletcode/config.toml` is generated on first start. `auth.mode` is required — the service refuses to start until it is set. A minimal setup:
+`~/.milletcode/config.toml` is generated by the one-line installer with a random login and password; when running from source it is created on first start. `auth.mode` is required — the service refuses to start until it is set. A minimal setup:
 
 ```toml
 [auth]
@@ -320,7 +322,7 @@ remote_mode = "ssh"
 claude = "/home/dev/.local/bin/claude"   # CLI path on the remote host
 ```
 
-Run `make service-restart` and rescan. Sessions run the agent directly on the remote host; file browsing and downloads go over SFTP. SSH private keys stay on the control side and are never shipped to the browser.
+Restart the service (`launchctl unload` followed by `launchctl load ~/Library/LaunchAgents/com.milletcode.milletcode.plist` on macOS; `sudo systemctl restart milletcode` on Linux) and rescan. Sessions run the agent directly on the remote host; file browsing and downloads go over SFTP. SSH private keys stay on the control side and are never shipped to the browser.
 
 Full field reference: [multi-agent configuration](docs/user-manual/zh-CN/multi-agent-claude.md) and [remote directories](docs/user-manual/zh-CN/remote-directories.md) in the user manual.
 
@@ -344,14 +346,14 @@ To integrate Milletcode into internal platforms, configure a static API Token st
 ```bash
 # List projects
 curl -H "Authorization: Bearer $MILLETCODE_TOKEN" \
-  http://127.0.0.1:3030/api/projects
+  http://127.0.0.1:9527/api/projects
 
 # Append a task to an existing session
 curl -X POST \
   -H "Authorization: Bearer $MILLETCODE_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"content":"Run the tests and summarize the failures"}' \
-  http://127.0.0.1:3030/api/sessions/default/order-service/claude-code/default/message
+  http://127.0.0.1:9527/api/sessions/default/order-service/claude-code/default/message
 ```
 
 The complete REST/WebSocket reference lives in [docs/developer-guide.md](docs/developer-guide.md). Teams that already have a dev portal or CI system can use Milletcode as the agent-execution and session-management layer, rather than replacing their existing entry points.
@@ -360,7 +362,7 @@ The complete REST/WebSocket reference lives in [docs/developer-guide.md](docs/de
 
 Milletcode manages more than chat logs — it manages real projects, terminals and remote hosts — so define your security boundary before deploying. At minimum:
 
-- **Don't expose port 3030 directly to the public internet.** Bind `127.0.0.1` and put Nginx or Caddy with TLS in front, or restrict source IPs with a firewall.
+- **Don't expose the service port (9527 by default with the one-line installer) directly to the public internet.** Bind `127.0.0.1` only (`MILLETCODE_HOST=127.0.0.1` at install time) and put Nginx or Caddy with TLS in front, or restrict source IPs with a firewall.
 - **Keep human approval on by default.** Don't flip on `auto_approve` just to chase automation.
 - **Only attach hosts you own and trust.** A remote directory means the agent can execute commands on that host.
 - **Treat Alpha features with care.** The browser terminal exposes the target environment's shell to workbench users; port forwarding widens access to remote services.

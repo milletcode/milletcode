@@ -243,10 +243,14 @@ async fn main() -> anyhow::Result<()> {
 
     // Restore in-memory session state from database (metadata only, no process respawn)
     session_manager.restore_sessions();
+    // 后台回收上一实例遗留的 agent 进程（崩溃 / kill -9 后的残留），不阻塞启动
+    session_manager.spawn_startup_reclaim();
 
     // Backend-driven idle notification — server-side detection keeps working
     // when the browser tab is closed or frozen.
     session_manager.spawn_idle_notifier();
+    // 信号处理任务的句柄（AppState 稍后会拿走 session_manager 本体）
+    let session_manager_for_shutdown = session_manager.clone();
 
     let env = std::env::var("MILLET_ENV").unwrap_or_else(|_| "production".to_string());
     tracing::info!("Running environment: {}", env);
@@ -344,11 +348,59 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&listen).await?;
 
     tracing::info!("Server listening on http://{}", listen);
-    axum::serve(
+
+    // SIGTERM / SIGINT → 优雅关闭：先整组回收所有 agent 进程再退出。服务被
+    // launchd/systemd 重启或 Ctrl+C 时，agent 子进程不会随后端一起死（它们自成
+    // 进程组），不回收就成了 UI 显示"已停止"却还活着的孤儿。
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (cleanup_done_tx, cleanup_done_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let session_manager = session_manager_for_shutdown;
+        tokio::spawn(async move {
+            let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+            let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .expect("install SIGINT handler");
+            tokio::select! {
+                _ = sigterm.recv() => tracing::warn!("Shutdown: SIGTERM received"),
+                _ = sigint.recv() => tracing::warn!("Shutdown: SIGINT received"),
+            }
+            // 再收到信号立即退出，不等清理预算耗尽
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = sigterm.recv() => {}
+                    _ = sigint.recv() => {}
+                }
+                tracing::warn!("Shutdown: second signal received, exiting immediately");
+                std::process::exit(130);
+            });
+            // 通知 axum 停止接新连接；不依赖它返回——WebSocket 长连接会让它挂住
+            let _ = shutdown_tx.send(true);
+            let budget = Duration::from_secs(15);
+            match tokio::time::timeout(budget, session_manager.shutdown_cleanup()).await {
+                Ok(()) => tracing::warn!("Shutdown: agent processes cleaned up, exiting"),
+                Err(_) => tracing::warn!(budget_secs = budget.as_secs(), "Shutdown: cleanup exceeded budget, exiting anyway"),
+            }
+            let _ = cleanup_done_tx.send(());
+            std::process::exit(0);
+        });
+    }
+
+    let serve_result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await?;
+    .with_graceful_shutdown(async move {
+        let mut rx = shutdown_rx;
+        // 首次信号即触发；发送端 drop 时 changed() 也返回 Err，同样放行退出
+        let _ = rx.changed().await;
+    })
+    .await;
+
+    // serve 只在关闭信号后返回（连接已全部关闭）；清理任务此时可能还在跑，
+    // 等它收尾再退出——runtime 关闭会把它半路取消，进程就又漏了。
+    let _ = cleanup_done_rx.await;
+    serve_result?;
 
     Ok(())
 }

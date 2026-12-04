@@ -36,6 +36,17 @@ pub struct SmartcodeAdapter {
     /// 系统设置（GPT API 配置）——启动注入 model/base_url/api_key 的权威来源
     settings: crate::db::SettingsStore,
     sessions: parking_lot::Mutex<std::collections::HashMap<SessionId, MilletSessionState>>,
+    /// stop_session 之后仍在收尾的会话（shutdown 消息 → 2s 后硬杀）：wait 任务结束
+    /// 时翻转 alive。has_process 据此继续判活（否则 stop 一返回就"已死"，优雅关闭
+    /// 会在硬杀落地前退出进程），force stop / kill_existing 据此立即硬杀并等待退出。
+    stopping: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<SessionId, StoppingState>>>,
+}
+
+struct StoppingState {
+    kill_notify: std::sync::Arc<tokio::sync::Notify>,
+    dead_rx: TokioMutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    session_path: Option<String>,
 }
 
 struct MilletSessionState {
@@ -75,6 +86,16 @@ impl SmartcodeAdapter {
             config_manager,
             settings,
             sessions: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            stopping: std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    /// 跳过优雅窗口立即硬杀，并等 wait 任务确认进程退出后返回。
+    async fn hard_kill_stopping(stopping: StoppingState) {
+        stopping.kill_notify.notify_one();
+        let dead_rx = stopping.dead_rx.lock().await.take();
+        if let Some(rx) = dead_rx {
+            let _ = rx.await;
         }
     }
 
@@ -419,6 +440,13 @@ impl SmartcodeAdapter {
     /// session_path（restore/resume 仍用同一路径）。进程句柄在 wait 任务手里，
     /// 经 kill_notify 请求硬杀并等它确认退出后再返回。
     async fn kill_existing(&self, session_id: &SessionId) -> Option<String> {
+        // 刚被 stop、还在 2s 优雅窗口里的会话：硬杀并等它退出，再让 resume 拉起新进程
+        let stopping = self.stopping.lock().remove(session_id);
+        if let Some(stopping) = stopping {
+            let path = stopping.session_path.clone();
+            Self::hard_kill_stopping(stopping).await;
+            return path;
+        }
         let existing = self.sessions.lock().remove(session_id);
         let state = existing?;
         state.cancel.cancel();
@@ -925,20 +953,45 @@ impl AgentAdapter for SmartcodeAdapter {
         Ok(())
     }
 
-    async fn stop_session(&self, session: &SessionHandle, _force: bool) -> Result<()> {
+    async fn stop_session(&self, session: &SessionHandle, force: bool) -> Result<()> {
         self.event_bus.emit(AgentEvent::SessionStatus {
             session_id: session.id.clone(),
             status: SessionStatus::Stopped,
             ts: AgentEvent::now(),
         });
 
+        // 上一轮 stop 还在 2s 优雅窗口里：force 时立即硬杀并等它退出，否则维持现状
+        let already_stopping = self.stopping.lock().contains_key(&session.id);
+        if already_stopping {
+            if force {
+                let stopping = self.stopping.lock().remove(&session.id).expect("checked above");
+                Self::hard_kill_stopping(stopping).await;
+            }
+            return Ok(());
+        }
+
         let Some(state) = self.sessions.lock().remove(&session.id) else {
             tracing::info!(session = %session.id, "smartcode stop: no live adapter state (process may have already exited)");
             return Ok(());
         };
         state.cancel.cancel();
+        let session_path = state.session_path.lock().clone();
+        let stopping = StoppingState {
+            kill_notify: state.kill_notify.clone(),
+            dead_rx: state.dead_rx,
+            alive: state.alive.clone(),
+            session_path,
+        };
+        if force {
+            Self::hard_kill_stopping(stopping).await;
+            return Ok(());
+        }
         let stdin = state.stdin.clone();
-        let kill_notify = state.kill_notify.clone();
+        let kill_notify = stopping.kill_notify.clone();
+        let alive = stopping.alive.clone();
+        let stopping_map = self.stopping.clone();
+        let sid = session.id.clone();
+        self.stopping.lock().insert(sid.clone(), stopping);
         // 优雅收尾先行：shutdown 让 console 落盘后自行退出；wait 任务持有进程
         // 句柄，若 shutdown 未生效，下面的 kill_notify 触发硬杀兜底。
         tokio::spawn(async move {
@@ -954,10 +1007,17 @@ impl AgentAdapter for SmartcodeAdapter {
             }
         });
         // 给 shutdown 一点落盘时间（turn 进行中的优雅中止含断开 provider 请求，
-        // 可能超过 1s），随后硬杀（幂等；进程已自行退出时为无害 no-op）
+        // 可能超过 1s），随后硬杀（幂等；进程已自行退出时为无害 no-op）。
+        // wait 任务确认退出后清掉 stopping 表项；硬杀迟迟不生效时最多留 30s，
+        // 避免 has_process 永远把它算作活进程。
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
             kill_notify.notify_one();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while alive.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            stopping_map.lock().remove(&sid);
         });
 
         Ok(())
@@ -966,7 +1026,12 @@ impl AgentAdapter for SmartcodeAdapter {
     fn has_process(&self, session_id: &SessionId) -> bool {
         use std::sync::atomic::Ordering;
         let sessions = self.sessions.lock();
-        sessions
+        if let Some(state) = sessions.get(session_id) {
+            return state.alive.load(Ordering::Acquire);
+        }
+        drop(sessions);
+        self.stopping
+            .lock()
             .get(session_id)
             .map(|state| state.alive.load(Ordering::Acquire))
             .unwrap_or(false)
@@ -1144,6 +1209,8 @@ mod tests {
             ssh_passphrase: None,
             ssh_password: None,
             gitea_env: vec![],
+            session_tag: String::new(),
+            agent_tag: String::new(),
         }
     }
 

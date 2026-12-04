@@ -12,8 +12,204 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 
-use super::{Process, Runtime};
+use super::{Process, ProcessControl, Runtime};
 use crate::agents::RuntimeContext;
+
+/// 远程 pid 文件目录（远程 home 下，`$HOME` 由远程 shell 展开）
+pub(crate) const REMOTE_PID_DIR: &str = "$HOME/.milletcode/run";
+
+/// sshd 先转发 EOF（远端 stdout 写端全部关闭），随后才发 exit-status / exit-signal；
+/// EOF 之后再等这么久拿真实退出码，等不到按未知退出（-1）处理
+const EXIT_STATUS_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// pid 文件名 stem：会话复合键的百分号编码。键里含 `/`，不能直接当文件名；
+/// 非 `[A-Za-z0-9._-]` 的字节统一编成 `%XX`，保证不同键不会撞名。
+pub(crate) fn pid_file_stem(session_key: &str) -> String {
+    let mut out = String::with_capacity(session_key.len());
+    for byte in session_key.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// 会话 key 对应的远程 pid 文件路径（`$HOME` 前缀，由远程 shell 展开）
+pub(crate) fn remote_pid_file(session_key: &str) -> String {
+    format!("{REMOTE_PID_DIR}/{}.pid", pid_file_stem(session_key))
+}
+
+/// 拼接远程 exec 命令链。
+///
+/// `pid_file` 为 Some 时在启动 agent 之前把 `$$`（及其启动时间戳）写进 pid 文件，
+/// 然后用 `exec` 让 agent 取代登录 shell：pid 不变，且 agent 正是 sshd 会话子进程
+/// ——自成进程组组长（pgid == pid）。之后 kill 脚本凭 pid 文件即可定位并整组回收；
+/// 没有 pid 文件的旧会话只能靠 `pkill -f` 模式匹配，对 codex/smartcode 是空操作。
+/// 命令链保持 `&&` 短路：nvm/cd 失败时 agent 不会启动。
+pub(crate) fn build_remote_command(
+    env: &[(&str, &str)],
+    working_dir: Option<&str>,
+    command: &str,
+    args: &[&str],
+    pid_file: Option<&str>,
+) -> String {
+    // Source nvm to ensure node/npm/claude are in PATH
+    // This is needed because SSH sessions don't load .bashrc/.zshrc by default
+    let mut cmd_parts = vec!["source ~/.nvm/nvm.sh 2>/dev/null || true".to_string()];
+
+    // Export environment variables to the remote shell
+    for (k, v) in env {
+        cmd_parts.push(format!("export {}={}", shell_escape(k), shell_escape(v)));
+    }
+
+    if let Some(dir) = working_dir {
+        cmd_parts.push(format!("cd {}", escape_remote_dir(dir)));
+    }
+
+    // Expand ~ to $HOME for command path (SSH doesn't expand ~ inside quotes)
+    // Don't shell_escape the command path when it contains $HOME — single quotes
+    // would prevent variable expansion. Use double quotes instead.
+    let escaped_command = if command.starts_with("~/") {
+        let expanded = format!("$HOME{}", &command[1..]);
+        format!("\"{}\"", expanded.replace('"', "\\\""))
+    } else if command == "~" {
+        "\"$HOME\"".to_string()
+    } else {
+        shell_escape(command).to_string()
+    };
+
+    // Build the full command with arguments
+    let mut full_cmd = escaped_command;
+    for arg in args {
+        full_cmd.push(' ');
+        full_cmd.push_str(&shell_escape(arg));
+    }
+
+    let prefix = cmd_parts.join(" && ");
+    match pid_file {
+        Some(pid_file) => format!(
+            "{prefix} && {{ mkdir -p {REMOTE_PID_DIR} 2>/dev/null; \
+             {{ echo $$; ps -o lstart= -p $$ 2>/dev/null | tr -d ' '; }} > \"{pid_file}\" 2>/dev/null; \
+             exec {full_cmd}; }}"
+        ),
+        None => format!("{prefix} && {full_cmd}"),
+    }
+}
+
+/// cmdline 守卫用的标识：含 shell 特殊字符时返回空串（放弃守卫）而不是拼出坏脚本
+pub(crate) fn kill_needle(agent_tag: &str) -> &str {
+    if !agent_tag.is_empty() && agent_tag.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c)) {
+        agent_tag
+    } else {
+        ""
+    }
+}
+
+/// 回收尾部：取 `$pid` 的 pgid → 拒绝自身组 / pgid ≤ 1 → 收集 agent 直接子进程里自成的进程组
+/// （Claude Code 的 Bash 工具给每条命令单独建组，不收进来 stop 后命令进程会留下）→
+/// `kill -TERM` 这些组 → 等 ≤ grace 秒 → `kill -KILL` → 执行 `cleanup` → 输出 `killed` 结果行。
+/// 调用方负责先校验 `$pid` / `$cmd`。
+fn kill_group_tail(cleanup: &str, force: bool, grace: std::time::Duration) -> String {
+    let force = if force { "force" } else { "" };
+    let grace_secs = grace.as_secs().clamp(1, 30);
+    format!(
+        "pgid=$(ps -o pgid= -p \"$pid\" 2>/dev/null | tr -d ' '); \
+[ \"$pgid\" -gt 1 ] 2>/dev/null || {{ echo \"nopgid pid=$pid pgid=$pgid\"; exit 0; }}; \
+mine=$(ps -o pgid= -p $$ | tr -d ' '); \
+if [ \"$pgid\" = \"$mine\" ]; then echo \"refused self pgid=$pgid\"; exit 0; fi; \
+kg=\"\"; \
+for c in $(ps -eo pid=,ppid= 2>/dev/null | awk -v p=\"$pid\" '$2==p {{print $1}}'); do \
+  cg=$(ps -o pgid= -p \"$c\" 2>/dev/null | tr -d ' '); \
+  if [ -n \"$cg\" ] && [ \"$cg\" -gt 1 ] 2>/dev/null && [ \"$cg\" != \"$pgid\" ] && [ \"$cg\" != \"$mine\" ]; then kg=\"$kg -$cg\"; fi; \
+done; \
+if [ \"{force}\" != \"force\" ]; then \
+  kill -TERM $kg \"-$pgid\" 2>/dev/null; \
+  i=0; while [ \"$i\" -lt {grace_secs} ]; do kill -0 \"$pid\" 2>/dev/null || break; sleep 1; i=$((i+1)); done; \
+fi; \
+kill -KILL $kg \"-$pgid\" 2>/dev/null; \
+{cleanup} \
+echo \"killed pid=$pid pgid=$pgid cmd=$cmd\""
+    )
+}
+
+/// 远程进程组回收脚本（POSIX sh / bash / zsh 均可解析）。
+///
+/// pid 文件 → 校验身份（优先启动时间戳，其次 cmdline 含 agent_tag；pid 被复用时
+/// 判为 stale 只删文件不杀）→ 取 pgid → 拒绝自身组 / pgid ≤ 1 → `kill -TERM -pgid`
+/// → 等 ≤ grace 秒 → `kill -KILL -pgid` → 删 pid 文件。输出一行结果，前缀为
+/// `killed` / `gone` / `stale` / `badpid` / `nopid` / `nopgid` / `refused`。
+pub(crate) fn remote_kill_script(pid_file: &str, agent_tag: &str, force: bool, grace: std::time::Duration) -> String {
+    // 时间戳不可用时才用 cmdline 守卫
+    let needle = kill_needle(agent_tag);
+    format!(
+        "pidfile=\"{pid_file}\"; \
+[ -f \"$pidfile\" ] || {{ echo \"nopid $pidfile\"; exit 0; }}; \
+pid=\"\"; stamp=\"\"; \
+{{ read -r pid; read -r stamp; }} < \"$pidfile\"; \
+case \"$pid\" in \"\"|*[!0-9]*) echo \"badpid $pid\"; rm -f \"$pidfile\"; exit 0;; esac; \
+cmd=$(ps -p \"$pid\" -o command= 2>/dev/null); \
+[ -n \"$cmd\" ] || {{ echo \"gone pid=$pid\"; rm -f \"$pidfile\"; exit 0; }}; \
+if [ -n \"$stamp\" ]; then \
+  [ \"$(ps -p \"$pid\" -o lstart= 2>/dev/null | tr -d ' ')\" = \"$stamp\" ] || {{ echo \"stale pid=$pid cmd=$cmd\"; rm -f \"$pidfile\"; exit 0; }}; \
+elif [ -n \"{needle}\" ]; then \
+  case \"$cmd\" in *\"{needle}\"*) ;; *) echo \"stale pid=$pid cmd=$cmd\"; rm -f \"$pidfile\"; exit 0;; esac; \
+fi; \
+{}",
+        kill_group_tail("rm -f \"$pidfile\"; ", force, grace)
+    )
+}
+
+/// 按 pid 结束远程进程（调试面板用）：pid 不存在报 `gone`；命令行不含 agent_tag
+/// 报 `stale`（pid 已被别的进程复用）；否则走进程组回收尾部。
+pub(crate) fn remote_kill_pid_script(pid: u32, agent_tag: &str, force: bool, grace: std::time::Duration) -> String {
+    let needle = kill_needle(agent_tag);
+    format!(
+        "pid=\"{pid}\"; \
+cmd=$(ps -p \"$pid\" -o command= 2>/dev/null); \
+[ -n \"$cmd\" ] || {{ echo \"gone pid=$pid\"; exit 0; }}; \
+if [ -n \"{needle}\" ]; then \
+  case \"$cmd\" in *\"{needle}\"*) ;; *) echo \"stale pid=$pid cmd=$cmd\"; exit 0;; esac; \
+fi; \
+{}",
+        kill_group_tail("", force, grace)
+    )
+}
+
+/// `remote_kill_script` 的结果：取输出里第一行可识别的结果行，登录 shell 的
+/// 噪声（zsh 提示、motd……）不影响判断。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoteKillVerdict {
+    /// 已向整个进程组 TERM/KILL，附 `pid=… pgid=… cmd=…`
+    Killed(String),
+    /// pid 已不存在（pid 文件已由脚本删除）
+    Gone(String),
+    /// pid 被别的进程复用，没杀（pid 文件已由脚本删除）
+    Stale(String),
+    /// 没有 pid 文件：升级前启动的会话
+    NoPid(String),
+    /// badpid / nopgid / refused：脚本没完成回收，附原始结果行
+    NotDone(String),
+    /// 没有可识别的结果行（远端 ps 不可用、连接中断……）
+    Unknown,
+}
+
+pub(crate) fn parse_remote_kill_output(output: &str) -> RemoteKillVerdict {
+    for line in output.lines().map(str::trim) {
+        let (tag, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match tag {
+            "killed" => return RemoteKillVerdict::Killed(rest.to_string()),
+            "gone" => return RemoteKillVerdict::Gone(rest.to_string()),
+            "stale" => return RemoteKillVerdict::Stale(rest.to_string()),
+            "nopid" => return RemoteKillVerdict::NoPid(rest.to_string()),
+            "badpid" | "nopgid" | "refused" => {
+                return RemoteKillVerdict::NotDone(line.to_string());
+            }
+            _ => {}
+        }
+    }
+    RemoteKillVerdict::Unknown
+}
 
 /// SSH config entry parsed from ~/.ssh/config
 #[derive(Debug, Clone, Default)]
@@ -336,18 +532,22 @@ impl client::Handler for SshHandler {
 /// Shared SSH connection handle (cloneable, thread-safe)
 pub type SharedSshHandle = Arc<TokioMutex<client::Handle<SshHandler>>>;
 
-/// Run a one-shot command on an existing shared handle and drain its output
-/// until the channel closes. Fire-and-forget is not enough when the caller
-/// must observe the command's effect (e.g. pkill) before continuing.
-pub(crate) async fn exec_one_shot(handle: &SharedSshHandle, cmd: &str) -> Result<()> {
+/// 在已有连接上执行一次性命令，收集 stdout/stderr 文本直到 channel 关闭
+/// （kill 脚本的结果行靠它回传）。
+pub(crate) async fn exec_capture(handle: &SharedSshHandle, cmd: &str) -> Result<String> {
     let mut channel = handle.lock().await.channel_open_session().await?;
     channel.exec(false, cmd.to_string()).await?;
+    let mut out = String::new();
     while let Some(msg) = channel.wait().await {
-        if matches!(msg, ChannelMsg::Close) {
-            break;
+        match msg {
+            ChannelMsg::Data { data, .. } | ChannelMsg::ExtendedData { data, .. } => {
+                out.push_str(&String::from_utf8_lossy(&data));
+            }
+            ChannelMsg::Close { .. } => break,
+            _ => {}
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Establish an SSH connection and return a shared handle
@@ -894,20 +1094,33 @@ fn parse_proxy_jump(proxy_jump: &str) -> (String, Option<String>, u16) {
 /// SSH remote runtime (uses a shared connection handle)
 pub struct SshRuntime {
     handle: SharedSshHandle,
+    /// 会话 pid 文件（远程 `$HOME` 相对路径）；工具性调用（git status 等）为 None
+    pid_file: Option<String>,
+    agent_tag: String,
 }
 
 impl SshRuntime {
-    /// Connect to a remote host via SSH (creates a new connection)
+    /// spawn 侧的 pid 文件路径：与回收侧 `remote_pid_file(session_key)` 必须一致，
+    /// 否则启动回收找不到文件。`session_tag` 已是编码后的 stem。
+    fn pid_file_for_tag(session_tag: &str) -> Option<String> {
+        (!session_tag.is_empty()).then(|| format!("{REMOTE_PID_DIR}/{session_tag}.pid"))
+    }
+
+    /// Connect to a remote host via SSH (creates a new connection).
+    /// ctx 带 session_tag 时，spawn 的进程会在远端写 pid 文件并 `exec` 启动。
     pub async fn connect(ctx: &RuntimeContext) -> Result<Self> {
         let handle = connect_ssh(ctx).await?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            pid_file: Self::pid_file_for_tag(&ctx.session_tag),
+            agent_tag: ctx.agent_tag.clone(),
+        })
     }
 
     /// Get the shared handle (for connection pooling)
     pub fn shared_handle(&self) -> SharedSshHandle {
         self.handle.clone()
     }
-
 }
 
 /// SSH process wrapper
@@ -921,6 +1134,8 @@ pub struct SshProcess {
     stderr_rx: Option<mpsc::Receiver<Vec<u8>>>,
     exit_rx: Option<mpsc::Receiver<i32>>,
     signal_tx: Option<mpsc::Sender<Sig>>,
+    /// 远程 pid 文件存在时的进程组控制句柄（无会话上下文的工具性 spawn 为 None）
+    control: Option<ProcessControl>,
 }
 
 #[async_trait]
@@ -957,6 +1172,11 @@ impl Process for SshProcess {
     }
 
     async fn kill(&mut self) -> Result<()> {
+        // 整组 SIGKILL：按 pid 文件定位进程组，不再只靠 sshd 向单个 pid 转发信号
+        // （无 pid 文件的工具性 spawn 退回仅有关闭 channel 一条路）。
+        if let Some(control) = &self.control {
+            let _ = control.terminate(true, std::time::Duration::ZERO).await;
+        }
         // Send SIGTERM to the remote process
         if let Some(signal_tx) = self.signal_tx.take() {
             let _ = signal_tx.send(Sig::TERM).await;
@@ -970,6 +1190,10 @@ impl Process for SshProcess {
     fn id(&self) -> u32 {
         self.channel_id
     }
+
+    fn control(&self) -> Option<ProcessControl> {
+        self.control.clone()
+    }
 }
 
 #[async_trait]
@@ -981,43 +1205,7 @@ impl Runtime for SshRuntime {
         working_dir: Option<&str>,
         env: Vec<(&str, &str)>,
     ) -> Result<Box<dyn Process>> {
-        // Build the remote command string
-        let mut cmd_parts = Vec::new();
-
-        // Source nvm to ensure node/npm/claude are in PATH
-        // This is needed because SSH sessions don't load .bashrc/.zshrc by default
-        cmd_parts.push("source ~/.nvm/nvm.sh 2>/dev/null || true".to_string());
-
-        // Export environment variables to the remote shell
-        for (k, v) in env {
-            cmd_parts.push(format!("export {}={}", shell_escape(k), shell_escape(v)));
-        }
-
-        if let Some(dir) = working_dir {
-            cmd_parts.push(format!("cd {}", escape_remote_dir(dir)));
-        }
-
-        // Expand ~ to $HOME for command path (SSH doesn't expand ~ inside quotes)
-        // Don't shell_escape the command path when it contains $HOME — single quotes
-        // would prevent variable expansion. Use double quotes instead.
-        let escaped_command = if command.starts_with("~/") {
-            let expanded = format!("$HOME{}", &command[1..]);
-            format!("\"{}\"", expanded.replace('"', "\\\""))
-        } else if command == "~" {
-            "\"$HOME\"".to_string()
-        } else {
-            shell_escape(command).to_string()
-        };
-
-        // Build the full command with arguments
-        let mut full_cmd = escaped_command;
-        for arg in args {
-            full_cmd.push(' ');
-            full_cmd.push_str(&shell_escape(arg));
-        }
-        cmd_parts.push(full_cmd);
-
-        let remote_cmd = cmd_parts.join(" && ");
+        let remote_cmd = build_remote_command(&env, working_dir, command, args, self.pid_file.as_deref());
         tracing::info!(cmd = %remote_cmd, "Spawning remote process via SSH");
 
         // Open a new SSH channel
@@ -1042,11 +1230,12 @@ impl Runtime for SshRuntime {
         // Spawn a single background task that owns the Channel and handles:
         // 1. Reading from channel.wait() → forward to stdout_tx
         // 2. Reading from stdin_rx → write to channel.data()
-        // 3. Handling exit status → forward to exit_tx
+        // 3. Handling exit status → forward to exit_tx（EOF 之后才到，见 EXIT_STATUS_GRACE）
         // 4. Handling signal_rx → send signal to remote process
         tokio::spawn(async move {
             let mut stdin_rx = stdin_rx;
             let mut channel = channel;
+            let mut eof_deadline: Option<tokio::time::Instant> = None;
 
             loop {
                 tokio::select! {
@@ -1077,6 +1266,14 @@ impl Runtime for SshRuntime {
                         }
                     }
 
+                    // EOF 之后退出码迟迟不来（连接半开等）：不再无限等下去
+                    _ = tokio::time::sleep_until(
+                        eof_deadline.unwrap_or_else(|| tokio::time::Instant::now() + EXIT_STATUS_GRACE)
+                    ), if eof_deadline.is_some() => {
+                        let _ = exit_tx.send(-1).await;
+                        break;
+                    }
+
                     // Read from SSH channel and forward to stdout
                     msg = channel.wait() => {
                         match msg {
@@ -1098,8 +1295,15 @@ impl Runtime for SshRuntime {
                                 let _ = exit_tx.send(-1).await;
                                 break;
                             }
-                            Some(ChannelMsg::Eof { .. }) | Some(ChannelMsg::Close { .. }) | None => {
-                                let _ = exit_tx.send(0).await;
+                            // EOF 不代表退出：被 TERM/KILL 的远端进程也是先 EOF 再 exit-signal，
+                            // 在这里收尾会把崩溃掩盖成 0。继续等退出码。
+                            Some(ChannelMsg::Eof) => {
+                                eof_deadline =
+                                    Some(tokio::time::Instant::now() + EXIT_STATUS_GRACE);
+                            }
+                            // 没拿到退出码就关了（连接断开 / 本地主动 close）：按未知退出处理
+                            Some(ChannelMsg::Close) | None => {
+                                let _ = exit_tx.send(-1).await;
                                 break;
                             }
                             _ => {
@@ -1112,6 +1316,12 @@ impl Runtime for SshRuntime {
             }
         });
 
+        let control = self.pid_file.as_ref().map(|pid_file| ProcessControl::Remote {
+            handle: self.handle.clone(),
+            pid_file: pid_file.clone(),
+            agent_tag: self.agent_tag.clone(),
+        });
+
         Ok(Box::new(SshProcess {
             channel_id,
             stdin_tx: Some(stdin_tx),
@@ -1119,6 +1329,7 @@ impl Runtime for SshRuntime {
             stderr_rx: Some(stderr_rx),
             exit_rx: Some(exit_rx),
             signal_tx: Some(signal_tx),
+            control,
         }))
     }
 }
@@ -1232,4 +1443,146 @@ pub(crate) fn shell_escape(s: &str) -> String {
     }
     // Otherwise, wrap in single quotes and escape any single quotes
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod remote_pid_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pid_file_stem_percent_encodes_separators_and_unicode() {
+        assert_eq!(
+            pid_file_stem("WebApps/demo-web/claude/session-name"),
+            "WebApps%2Fdemo-web%2Fclaude%2Fsession-name"
+        );
+        assert_eq!(pid_file_stem("中文/codex/s1"), "%E4%B8%AD%E6%96%87%2Fcodex%2Fs1");
+        // 键里的 '%' 自身也要编码，否则 'a/b' 与 'a%b' 撞名
+        assert_ne!(pid_file_stem("a/b"), pid_file_stem("a%b"));
+        assert_eq!(pid_file_stem("a%b"), "a%25b");
+    }
+
+    #[test]
+    fn remote_pid_file_lives_under_home_run_dir() {
+        assert_eq!(remote_pid_file("k/p/c/s"), "$HOME/.milletcode/run/k%2Fp%2Fc%2Fs.pid");
+    }
+
+    /// 回收侧按会话 key 直接算路径；spawn 侧从已编码的 session_tag 拼。两边必须
+    /// 指向同一个文件（曾经因为二次编码 `%` 而错位，启动回收永远 nopid）。
+    #[test]
+    fn spawn_side_pid_file_matches_reclaim_side_path() {
+        let key = "m4-02/proj/claude/session-name";
+        assert_eq!(
+            SshRuntime::pid_file_for_tag(&pid_file_stem(key)),
+            Some(remote_pid_file(key))
+        );
+        assert_eq!(SshRuntime::pid_file_for_tag(""), None);
+    }
+
+    #[test]
+    fn build_remote_command_without_pid_file_keeps_short_circuit_chain() {
+        let cmd = build_remote_command(&[("A", "b c")], Some("~/proj"), "claude", &["--x", "y z"], None);
+        assert_eq!(
+            cmd,
+            "source ~/.nvm/nvm.sh 2>/dev/null || true && export A='b c' && cd \"$HOME/proj\" && claude --x 'y z'"
+        );
+    }
+
+    #[test]
+    fn build_remote_command_with_pid_file_writes_pid_then_execs() {
+        let cmd = build_remote_command(&[], Some("/srv/app"), "claude", &["--resume", "u1"], Some("$HOME/.milletcode/run/x.pid"));
+        let (prefix, tail) = cmd.split_once(" && { ").expect("grouped tail");
+        // nvm/cd 失败时整个 { } 被短路：agent 不会启动，与无 pid 文件的旧行为一致
+        assert_eq!(prefix, "source ~/.nvm/nvm.sh 2>/dev/null || true && cd /srv/app");
+        assert!(tail.starts_with("mkdir -p $HOME/.milletcode/run 2>/dev/null; { echo $$; ps -o lstart= -p $$ 2>/dev/null | tr -d ' '; } > \"$HOME/.milletcode/run/x.pid\" 2>/dev/null; exec claude --resume u1; }"), "{tail}");
+        // $$ 与 exec 之间不能出现子 shell，否则 pid 文件记的不是 agent 的 pid
+        assert!(!tail.contains("( echo"));
+    }
+
+    #[test]
+    fn kill_script_graceful_mode_terms_waits_then_kills() {
+        let s = remote_kill_script("$HOME/.milletcode/run/x.pid", "claude", false, Duration::from_secs(3));
+        let stale = s.find("\"stale").unwrap();
+        let refused = s.find("refused self").unwrap();
+        let kids = s.find("ps -eo pid=,ppid=").unwrap();
+        let term = s.find("kill -TERM $kg \"-$pgid\"").unwrap();
+        let wait = s.find("while [ \"$i\" -lt 3 ]").unwrap();
+        let kill = s.find("kill -KILL $kg \"-$pgid\"").unwrap();
+        assert!(stale < refused && refused < kids && kids < term && term < wait && wait < kill, "{s}");
+        assert!(s.ends_with("echo \"killed pid=$pid pgid=$pgid cmd=$cmd\""));
+        // 启动时间戳守卫（去空格比较）优先于 cmdline 守卫
+        assert!(s.contains("if [ -n \"$stamp\" ]; then"));
+        assert!(s.contains("elif [ -n \"claude\" ]; then"));
+        assert!(s.contains("tr -d ' '"));
+        // pgid ≤ 1（launchd/init 组）拒杀
+        assert!(s.contains("[ \"$pgid\" -gt 1 ] 2>/dev/null ||"));
+        // 子进程组：只收 agent 组之外、自身组之外、> 1 的组
+        assert!(s.contains("[ \"$cg\" != \"$pgid\" ] && [ \"$cg\" != \"$mine\" ]"));
+    }
+
+    #[test]
+    fn kill_script_force_mode_skips_term() {
+        let s = remote_kill_script("f", "codex", true, Duration::from_secs(3));
+        assert!(s.contains("if [ \"force\" != \"force\" ]; then"));
+        assert!(s.contains("kill -KILL $kg \"-$pgid\""));
+    }
+
+    #[test]
+    fn kill_script_drops_unsafe_instead_of_breaking_the_shell() {
+        let s = remote_kill_script("f", "claude\"; rm -rf /", false, Duration::from_secs(1));
+        assert!(!s.contains("rm -rf /"));
+        assert!(s.contains("elif [ -n \"\" ]; then"));
+        // grace 至少 1 秒，避免 force=false 时 sleep 循环形同虚设
+        let zero = remote_kill_script("f", "claude", false, Duration::ZERO);
+        assert!(zero.contains("while [ \"$i\" -lt 1 ]"));
+    }
+
+    #[test]
+    fn kill_pid_script_guards_identity_then_reuses_group_tail() {
+        let s = remote_kill_pid_script(42, "codex", false, Duration::from_secs(2));
+        assert!(s.starts_with("pid=\"42\"; "));
+        let gone = s.find("echo \"gone pid=$pid\"").unwrap();
+        let stale = s.find("*\"codex\"*) ;; *) echo \"stale pid=$pid").unwrap();
+        let term = s.find("kill -TERM $kg \"-$pgid\"").unwrap();
+        let kill = s.find("kill -KILL $kg \"-$pgid\"").unwrap();
+        assert!(gone < stale && stale < term && term < kill, "{s}");
+        assert!(s.ends_with("echo \"killed pid=$pid pgid=$pgid cmd=$cmd\""));
+        // 按 pid 回收没有 pid 文件可删
+        assert!(!s.contains("rm -f"));
+        assert!(s.contains("while [ \"$i\" -lt 2 ]"));
+        // 标识不安全时放弃 cmdline 守卫而不是拼出坏脚本
+        let unsafe_tag = remote_kill_pid_script(42, "x\"; rm -rf /", false, Duration::from_secs(1));
+        assert!(!unsafe_tag.contains("rm -rf /"));
+        assert!(unsafe_tag.contains("if [ -n \"\" ]; then"));
+    }
+
+    #[test]
+    fn parse_kill_output_maps_every_verdict_line() {
+        assert_eq!(
+            parse_remote_kill_output("killed pid=42 pgid=42 cmd=node claude\n"),
+            RemoteKillVerdict::Killed("pid=42 pgid=42 cmd=node claude".into())
+        );
+        assert_eq!(parse_remote_kill_output("gone pid=42"), RemoteKillVerdict::Gone("pid=42".into()));
+        assert_eq!(
+            parse_remote_kill_output("stale pid=42 cmd=zsh"),
+            RemoteKillVerdict::Stale("pid=42 cmd=zsh".into())
+        );
+        assert_eq!(
+            parse_remote_kill_output("nopid $HOME/.milletcode/run/x.pid"),
+            RemoteKillVerdict::NoPid("$HOME/.milletcode/run/x.pid".into())
+        );
+        assert_eq!(
+            parse_remote_kill_output("refused self pgid=7"),
+            RemoteKillVerdict::NotDone("refused self pgid=7".into())
+        );
+    }
+
+    #[test]
+    fn parse_kill_output_skips_login_shell_noise_and_detects_unknown() {
+        // zsh 登录 shell 可能在脚本输出前后打印噪声
+        let noisy = "zsh: no matches found\nkilled pid=1 pgid=1 cmd=x\n";
+        assert_eq!(parse_remote_kill_output(noisy), RemoteKillVerdict::Killed("pid=1 pgid=1 cmd=x".into()));
+        assert_eq!(parse_remote_kill_output(""), RemoteKillVerdict::Unknown);
+        assert_eq!(parse_remote_kill_output("ps: command not found"), RemoteKillVerdict::Unknown);
+    }
 }

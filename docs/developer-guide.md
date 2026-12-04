@@ -61,6 +61,8 @@ The frontend lives in `frontend-svelte/` (Svelte 5 + SvelteKit + Vite, no React/
 
 ## Quick Start
 
+End users don't need this guide: the one-line installer (`curl -sfL https://milletcode.com/install.sh | sh`, see the [README](../README.md)) is the supported way to run Milletcode. Everything below is for building from source and working on the codebase. For the contribution workflow (branching, commit style, pull requests) read [CONTRIBUTING.md](../CONTRIBUTING.md).
+
 ### Prerequisites
 
 - **Rust** (stable toolchain, installed via [rustup](https://rustup.rs))
@@ -71,10 +73,30 @@ The frontend lives in `frontend-svelte/` (Svelte 5 + SvelteKit + Vite, no React/
 ### One-shot Setup
 
 ```bash
+git clone https://github.com/milletcode/milletcode.git
+cd milletcode
+
 make check        # verify required tools are installed
-make init         # guided init: deps check → make install (build + register system service)
+make init         # guided init: check → init-config → install → service-stop → dev
 make init-config  # only write a default ~/.milletcode/config.toml (random login password)
 ```
+
+`make init` is the once-per-clone shortcut. It asks you to type `yes`, then runs:
+
+| Step | Target | What happens |
+|---|---|---|
+| 1 | `make check` | verifies the toolchain (aborts when a required tool is missing) |
+| 2 | `make init-config` | writes `~/.milletcode/config.toml` with a random login and creates the workspace directories (skipped if the config already exists) |
+| 3 | `make install` | `make build` (frontend dist + backend release) + `make service-install` (installs the binary, registers and starts the system service) |
+| 4 | — | waits until `http://127.0.0.1:3030/api/health` answers, so the first start finishes initializing the embedded databases |
+| 5 | `make service-stop` | stops the service so it doesn't hold ports 3030/5180 |
+| 6 | `make dev` | starts the dev servers in the foreground (see below) |
+
+Things to know about the system service registered in step 3:
+
+- **It is the same service the one-line installer registers** (`com.milletcode.milletcode` launchd agent on macOS, `milletcode` systemd unit on Linux), only pointing at the locally built binary (`~/.local/bin/milletcode` on macOS, `/usr/local/bin/milletcode` on Linux). Running `make service-install` on a machine that was set up with the installer replaces that service definition.
+- **The listen address comes from `[web] listen_uri`** in `~/.milletcode/config.toml`. The `--host` argument baked into the service definition (`HOST=0.0.0.0` by default; override with `make service-install HOST=127.0.0.1`) only applies while `listen_uri` is unset, in which case the port is 3030. On a machine where the installer already wrote `listen_uri = "…:9527"`, that service keeps listening on 9527 and the health check in step 4 simply times out after 30 seconds.
+- **Config edits need a restart**: `make service-restart` for the service, or restart `make dev`.
 
 ### Manual Build and Run
 
@@ -107,7 +129,7 @@ make service-install   # register launchd (macOS) / systemd (Linux) service, aut
 
 ## Configuration
 
-Configuration is stored in `~/.milletcode/config.toml` and read once at startup. Unknown/stale keys are silently ignored; restart the service to apply changes.
+Configuration is stored in `~/.milletcode/config.toml` and read once at startup. Unknown/stale keys are silently ignored; restart the service to apply changes (`make service-restart`, or `launchctl` / `systemctl` directly).
 
 ```toml
 protect_mode = true

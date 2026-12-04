@@ -358,6 +358,8 @@ install_service_darwin() {
     LOG_ESC=$(xml_escape "$LOG_DIR")
     PATH_ESC=$(xml_escape "$SVC_PATH")
 
+    # 停止超时：后端收到 SIGTERM 后先整组回收 agent 进程（预算 15s）再退出；
+    # ExitTimeOut=30 给它留足时间（launchd 默认只等 20s）。
     printf '%s\n' \
         '<?xml version="1.0" encoding="UTF-8"?>' \
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -377,6 +379,8 @@ install_service_darwin() {
         '    <true/>' \
         '    <key>KeepAlive</key>' \
         '    <true/>' \
+        '    <key>ExitTimeOut</key>' \
+        '    <integer>30</integer>' \
         '    <key>StandardOutPath</key>' \
         "    <string>${LOG_ESC}/milletcode.log</string>" \
         '    <key>StandardErrorPath</key>' \
@@ -423,6 +427,9 @@ install_service_linux() {
     UNIT="/etc/systemd/system/${SERVICE_NAME}.service"
     SVC_PATH=$(capture_service_path)
 
+    # TimeoutStopSec=30：后端收到 SIGTERM 后先整组回收 agent 进程（预算 15s）再退出。
+    # 注意 systemd 默认 KillMode=control-group：服务停止时整个 cgroup 连同 agent
+    # 起的 dev server 一起被杀，"服务重启不丢 dev server"只在 macOS launchd 下成立。
     printf '%s\n' \
         '[Unit]' \
         'Description=MilletCode Agent Console' \
@@ -436,6 +443,7 @@ install_service_linux() {
         "ExecStart=$(unit_escape "${BIN_DIR}/milletcode") --host ${LISTEN_HOST}" \
         'Restart=on-failure' \
         'RestartSec=5' \
+        'TimeoutStopSec=30' \
         'Environment=MILETCODE_STATIC_CACHE_CONTROL=0' \
         "Environment=HOME=$(unit_escape "$RUN_HOME")" \
         "Environment=PATH=$(unit_escape "$SVC_PATH")" \
