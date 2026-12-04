@@ -21,7 +21,7 @@ mod oauth_proxy;
 mod pending;
 mod projects;
 pub mod proxy;
-mod sessions;
+pub(crate) mod sessions;
 mod settings;
 mod skills;
 mod slash_commands;

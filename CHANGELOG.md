@@ -6,7 +6,7 @@ Milletcode® multi-agent scheduling platform — every step forward, written dow
 
 - **No agents left running after a restart**: when Milletcode stops or restarts, every running agent now shuts down cleanly; and anything left behind by an unexpected exit is cleaned up automatically the next time it starts — remote environments included.
 - **Stops that really stop on remote environments**: stopping a session on a remote machine now ends the whole agent process tree, so nothing keeps running quietly in the background.
-- **No more false "session limit reached" errors**: leaving or closing a session page frees its slot right away, so only the sessions you actually have open count toward the limit; and when the limit really is reached, you are told why in plain words instead of a cryptic connection error.
+- **Session limit now counts sessions that are actually running**: the limit now means how many sessions may run at the same time — starting or resuming a session takes a slot, stopping it frees the slot; stopped and finished sessions take none, so to start one more, stop one first, and the number of pages you have open no longer matters. When the limit really is reached, creating, resuming, or sending a message tells you exactly why instead of a cryptic connection error, and the sidebar's "Sessions" indicator now shows the running count against the limit.
 
 ## v0.12.0
 

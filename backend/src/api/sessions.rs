@@ -73,6 +73,31 @@ pub async fn list_idle_sessions(State(state): State<Arc<AppState>>) -> impl Into
     Json(serde_json::json!({ "enabled": enabled, "idles": idles }))
 }
 
+/// 会话激活失败的统一映射：名额已满回 429（带 running/limit 供前端提示），
+/// 其余照旧 500。
+pub(crate) fn session_error_response(e: &anyhow::Error) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Some(limit) = e.downcast_ref::<crate::agents::SessionLimitError>() {
+        let body = serde_json::json!({
+            "error": limit.to_string(),
+            "code": "session_limit",
+            "running": limit.running,
+            "limit": limit.max,
+        });
+        return (status_for_session_error(e), Json(body)).into_response();
+    }
+    (status_for_session_error(e), Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+}
+
+/// 名额已满是 429，其它一律 500（调用方原本的行为）。
+pub(crate) fn status_for_session_error(e: &anyhow::Error) -> StatusCode {
+    if e.downcast_ref::<crate::agents::SessionLimitError>().is_some() {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 pub async fn create_session(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateSessionRequest>,
@@ -133,7 +158,7 @@ pub async fn create_session(
                 "agent_name": agent_name
             }))).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => session_error_response(&e),
     }
 }
 
@@ -286,7 +311,7 @@ pub async fn restore_session(
                 }))).into_response()
             }
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => session_error_response(&e),
     }
 }
 
@@ -299,7 +324,7 @@ pub async fn send_message(
     let session_id = SessionId(composite_key);
     match state.session_manager.send_message(&session_id, &req.content).await {
         Ok(()) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "sent" }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => session_error_response(&e),
     }
 }
 

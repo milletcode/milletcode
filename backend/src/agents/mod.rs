@@ -27,7 +27,7 @@ pub use adapters::codex::CodexAdapter;
 pub use adapters::deepseek::DeepSeekAdapter;
 pub use adapters::smartcode::SmartcodeAdapter;
 pub use registry::AgentRegistry;
-pub use session_manager::SessionManager;
+pub use session_manager::{SessionLimitError, SessionManager};
 
 /// Runtime context passed to adapters — contains per-session execution details
 /// that come from Project/DiscoveryPath rather than AgentConfig.

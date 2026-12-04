@@ -112,6 +112,9 @@ pub struct OnlineStats {
     pub total_connections: usize,
     pub total_subscriptions: usize,
     pub process_count: usize,
+    /// 同时运行的会话数（占 max_total_sessions 名额的那些）及其上限
+    pub running_sessions: usize,
+    pub max_total_sessions: usize,
     pub by_project: std::collections::HashMap<String, usize>,
 }
 
@@ -124,7 +127,10 @@ pub async fn get_online_stats(
         .map(|(k, v)| (k.0.clone(), *v))
         .collect();
     let total: usize = by_project.values().sum();
+    drop(registry);
     let total_subscriptions = state.ws_subscription_count.load(std::sync::atomic::Ordering::Relaxed);
+    let running_sessions = state.session_manager.running_session_count();
+    let max_total_sessions = state.config_manager.config().project.sessions.max_total_sessions();
 
     // Count claude processes managed by milletcode
     let process_count = count_claude_processes();
@@ -133,6 +139,8 @@ pub async fn get_online_stats(
         total_connections: total,
         total_subscriptions,
         process_count,
+        running_sessions,
+        max_total_sessions,
         by_project,
     })
 }

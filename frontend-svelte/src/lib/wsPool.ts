@@ -10,9 +10,8 @@
  * The pool maintains a session→projectKey mapping so callers can send
  * messages by session_id without knowing the projectKey.
  *
- * A connection whose last subscriber left is closed after a short grace: the
- * server caps live connections at max_total_sessions, so an idle one would
- * hold a slot that the next project page needs.
+ * A connection whose last subscriber left is closed after a short grace: an
+ * idle one would otherwise linger for a page that is never coming back.
  */
 
 import { apiFetch } from './api'
@@ -86,20 +85,6 @@ function bumpGeneration(projectKey: string) {
   return generation
 }
 
-// One rejection warning per projectKey per cooldown — the backend closes the
-// connection right after the frame and backoff retries every ≤15s, so an
-// unthrottled toast would spam the notification bar.
-const REJECT_WARN_COOLDOWN_MS = 60_000
-const lastRejectWarn = new Map<string, number>()
-
-function shouldWarnRejected(projectKey: string): boolean {
-  const now = Date.now()
-  const last = lastRejectWarn.get(projectKey) ?? 0
-  if (now - last < REJECT_WARN_COOLDOWN_MS) return false
-  lastRejectWarn.set(projectKey, now)
-  return true
-}
-
 // Session → projectKey mapping for routing messages
 const sessionToProject = new Map<string, string>()
 
@@ -153,14 +138,10 @@ export function subscribeWSStatus(projectKey: string | undefined, fn: StatusList
  * The session WS cannot use Basic auth (browser WS API cannot set headers),
  * so a one-time ticket is minted over an authenticated REST call first.
  */
-export function initWebSocket(projectKey: string, opts?: { manual?: boolean }) {
+export function initWebSocket(projectKey: string) {
   clearReconnectTimer(projectKey)
   clearIdleClose(projectKey)
   const generation = bumpGeneration(projectKey)
-  // A user-clicked retry must surface the rejection again even if the automatic
-  // reconnect loop toasted within the cooldown — the throttle is for machines,
-  // not for people asking "is it still full?".
-  if (opts?.manual) lastRejectWarn.delete(projectKey)
 
   const existing = wsPool.get(projectKey)
   if (existing && (existing.readyState === WebSocket.CONNECTING || existing.readyState === WebSocket.OPEN)) {
@@ -263,14 +244,6 @@ function connectWithTicket(projectKey: string, ticket: string) {
       msg = JSON.parse(event.data)
     } catch {
       // ignore parse errors
-      return
-    }
-    if (msg.type === 'connection_rejected') {
-      // Admission limit: the backend closes the connection right after this
-      // frame. Throttle the toast, and pin the next reconnect to the long end
-      // of the backoff (~12s) so freed slots are picked up without log spam.
-      reconnectAttempts.set(projectKey, 2)
-      if (shouldWarnRejected(projectKey) && onMessage) onMessage(msg)
       return
     }
     if (onMessage) onMessage(msg)

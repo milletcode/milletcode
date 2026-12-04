@@ -226,7 +226,9 @@ pub struct SessionSettings {
     /// "auto" = unlimited, or a number like "10".
     #[serde(default = "default_max_subscriptions")]
     pub max_subscriptions_per_project: String,
-    /// Max total sessions across all projects.
+    /// Max number of sessions running at the same time (across all projects).
+    /// A slot is taken when an agent process starts and freed when it stops;
+    /// starting one more is refused with a plain explanation until a slot frees.
     /// "auto" = calculated from CPU cores, or a number like "64".
     #[serde(default = "default_max_total_sessions")]
     pub max_total_sessions: String,
@@ -240,7 +242,7 @@ pub struct SessionSettings {
 }
 
 impl SessionSettings {
-    /// Calculate max total sessions based on CPU cores.
+    /// Calculate the max number of concurrently running sessions.
     pub fn max_total_sessions(&self) -> usize {
         if self.max_total_sessions == "auto" {
             let cpu_count = num_cpus::get();

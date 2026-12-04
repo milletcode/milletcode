@@ -273,14 +273,13 @@ function handleWSMessage(msg: any) {
       break
     }
 
-    case 'connection_rejected': {
-      // Admission limit on the server (max_total_sessions). The upgrade itself
-      // succeeded — this frame is the only way to know it wasn't a network
-      // error. Message text comes from the server.
+    case 'session_limit': {
+      // 同时运行的会话数已达上限：这次发消息 / 启动没被受理。会话本身没有出错
+      // （状态不动），只提示原因；文案由服务端给出。
       addNotification({
-        id: `ws-rejected-${Date.now()}`,
+        id: `session-limit-${sessionId}-${Date.now()}`,
         level: 'warning',
-        message: msg.message || `Connection limit reached (max ${msg.max ?? '?'})`,
+        message: msg.message || `Running session limit reached (max ${msg.max ?? '?'})`,
         ts: Date.now(),
       })
       break

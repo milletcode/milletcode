@@ -71,7 +71,7 @@ pub struct AppState {
     /// 第三方技能安装留痕（skills.redb）
     pub skills_store: db::SkillsStore,
     pub env: String,
-    /// WS connection registry: ProjectKey -> connection count. Used to enforce max_total_sessions.
+    /// WS connection registry: ProjectKey -> live connection count. Sidebar online stats only.
     pub ws_registry: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<crate::ws::ProjectKey, usize>>>,
     /// Total WS subscription count across all connections.
     pub ws_subscription_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,

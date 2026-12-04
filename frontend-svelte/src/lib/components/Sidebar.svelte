@@ -18,6 +18,7 @@
 
   // Status indicator state
   let sessionCount = $state(0)
+  let sessionLimit = $state(0)
   let taskCount = $state(0)
   let processCount = $state(0)
   let showSessionTooltip = $state(false)
@@ -54,11 +55,14 @@
       try {
         const res = await apiFetch('/api/settings/online')
         const data = await res.json()
-        sessionCount = data.total_connections || 0
+        // 会话数 = 同时运行的会话数（占 max_total_sessions 名额的），不是打开的页面数
+        sessionCount = data.running_sessions || 0
+        sessionLimit = data.max_total_sessions || 0
         taskCount = data.total_subscriptions || 0
         processCount = data.process_count || 0
       } catch {
         sessionCount = 0
+        sessionLimit = 0
         taskCount = 0
         processCount = 0
       }
@@ -212,7 +216,7 @@
           </button>
           {#if showSessionTooltip}
             <div class="absolute bottom-full left-1/2 -translate-x-1/2 mb-1 px-2 py-1 bg-gray-700 text-white text-xs rounded whitespace-nowrap z-50">
-              {$_('connection.sessions')}: {sessionCount}
+              {$_('connection.sessions')}: {sessionLimit > 0 ? `${sessionCount}/${sessionLimit}` : sessionCount}
             </div>
           {/if}
         </div>

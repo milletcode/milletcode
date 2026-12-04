@@ -194,6 +194,8 @@ scanner_enabled = false
 
 [project.sessions]
 max_subscriptions_per_project = "auto"
+# 同时运行的会话数上限（跨全部项目）：启动/恢复会话时占名额，停止即释放；
+# 已满时激活请求被拒（REST 429 / WS `session_limit` 帧）。"auto" 按 CPU 核数算。
 max_total_sessions = "auto"
 
 # One group per scan root. hostname + remote_mode = "ssh" makes it a remote group.

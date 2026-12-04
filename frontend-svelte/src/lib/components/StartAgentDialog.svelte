@@ -1,5 +1,7 @@
 <script lang="ts">
   import { _ } from 'svelte-i18n'
+  import { addNotification } from '$lib/stores/notification'
+  import { apiFetch } from '$lib/api'
 
   interface Props {
     sessionId: string
@@ -14,9 +16,18 @@
     starting = true
     try {
       // Call restore API to restart the agent
-      const res = await fetch(`/api/sessions/${sessionId}/restore`, { method: 'POST' })
+      const res = await apiFetch(`/api/sessions/${sessionId}/restore`, { method: 'POST' })
       if (res.ok) {
         onStart?.()
+      } else {
+        // 429 = 同时运行的会话数已达上限等；原因由服务端给出，不能吞掉
+        const err = await res.json().catch(() => ({}))
+        addNotification({
+          id: `start-agent-${sessionId}-${Date.now()}`,
+          level: 'warning',
+          message: err.error || `Failed (${res.status})`,
+          ts: Date.now(),
+        })
       }
     } catch {}
     // Reset starting state after a delay

@@ -213,6 +213,42 @@ fn is_active_session_status(status: &SessionStatus) -> bool {
     )
 }
 
+/// 同时运行的会话数已达上限（`[project.sessions] max_total_sessions`）。
+/// 独立类型：API 层据此回 429 而不是 500，WS 层据此回提示帧而不是只写日志。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("同时运行的会话数已达上限（{running}/{max}）。先停止一个正在运行的会话，或调高服务端配置 [project.sessions] max_total_sessions")]
+pub struct SessionLimitError {
+    pub running: usize,
+    pub max: usize,
+}
+
+/// 当前占着运行名额的会话数（不含 `exclude`——它正在被重新激活，不和自己冲突）。
+fn count_running_sessions(
+    sessions: &DashMap<SessionId, SessionInfo>,
+    exclude: Option<&SessionId>,
+) -> usize {
+    sessions
+        .iter()
+        .filter(|entry| {
+            Some(entry.key()) != exclude && is_active_session_status(&entry.value().status)
+        })
+        .count()
+}
+
+/// 激活会话前的名额检查：已满则拒绝。
+fn check_session_capacity(
+    sessions: &DashMap<SessionId, SessionInfo>,
+    exclude: Option<&SessionId>,
+    max: usize,
+) -> Result<()> {
+    let running = count_running_sessions(sessions, exclude);
+    if running >= max {
+        tracing::warn!(running = running, max = max, "Session activation rejected: running-session limit reached");
+        return Err(SessionLimitError { running, max }.into());
+    }
+    Ok(())
+}
+
 /// claude 进程确认退出后清理它的残留文件：`~/.claude/sessions/<pid>.json`
 /// （pid 被别的进程复用时会把死会话误判成活）与会话锁（残留会让下次 --resume 被拒）。
 fn cleanup_local_claude_files(pid: u32, claude_session_id: Option<&str>) {
@@ -558,6 +594,8 @@ impl SessionManager {
 
         // SessionId wraps composite key
         let session_id = SessionId::new(composite_key.clone());
+
+        check_session_capacity(&self.sessions, Some(&session_id), self.config.config().project.sessions.max_total_sessions())?;
 
         // Build RuntimeContext（带会话身份：远程 pid 文件）
         let runtime_ctx = self.session_runtime_context(project_path.as_ref(), &agent_id, &composite_key);
@@ -1259,6 +1297,11 @@ impl SessionManager {
     /// List all active sessions (in-memory only, no output)
     pub fn list_sessions(&self) -> Vec<SessionInfo> {
         self.sessions.iter().map(|e| e.value().clone()).collect()
+    }
+
+    /// 同时运行的会话数（占 max_total_sessions 名额的那些），供在线统计展示。
+    pub fn running_session_count(&self) -> usize {
+        count_running_sessions(&self.sessions, None)
     }
 
     /// List all sessions from redb (including completed/historical)
@@ -2111,6 +2154,8 @@ impl SessionManager {
             }
         }
 
+        check_session_capacity(&self.sessions, Some(session_id), self.config.config().project.sessions.max_total_sessions())?;
+
         // session_id.0 is composite key — direct O(1) lookup
         let record = self
             .get_session_by_key(&session_id.0)?
@@ -2207,6 +2252,9 @@ impl SessionManager {
     /// Create a new session from a redb record — starts a fresh Claude process
     /// with --session-id so it picks up existing conversation history.
     async fn create_session_from_record(&self, record: &SessionRecord) -> Result<()> {
+        let session_id = SessionId(record.session_id.clone());
+        check_session_capacity(&self.sessions, Some(&session_id), self.config.config().project.sessions.max_total_sessions())?;
+
         // project_id may be "keyword/name" (new records) or the raw ProjectPath
         // string (legacy records). Resolve it to a real ProjectPath; if the project
         // is gone, fail clearly instead of spawning in the local agent container.
@@ -2234,7 +2282,6 @@ impl SessionManager {
             .ok_or_else(|| anyhow::anyhow!("No adapter registered for: {}", agent_id))?;
 
         // session_id in record is now composite key
-        let session_id = SessionId(record.session_id.clone());
         let claude_session_id = record.claude_session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         let runtime_ctx = self.session_runtime_context(Some(&project_path), &agent_id, &session_id.0);
@@ -3069,5 +3116,79 @@ mod shutdown_tests {
         assert!(!is_shutdown_target(SessionStatus::Stopped, false));
         assert!(!is_shutdown_target(SessionStatus::Complete, false));
         assert!(!is_shutdown_target(SessionStatus::Error, false));
+    }
+}
+
+#[cfg(test)]
+mod session_limit_tests {
+    use super::*;
+
+    fn info(id: &str, status: SessionStatus) -> (SessionId, SessionInfo) {
+        (
+            SessionId(id.to_string()),
+            SessionInfo {
+                id: SessionId(id.to_string()),
+                claude_session_id: None,
+                project_path: None,
+                agent_id: "claude".to_string(),
+                agent_name: "claude".to_string(),
+                status,
+                created_at: chrono::Utc::now(),
+                prompt: String::new(),
+            },
+        )
+    }
+
+    fn sessions(pairs: &[(&str, SessionStatus)]) -> DashMap<SessionId, SessionInfo> {
+        pairs.iter().map(|(id, s)| info(id, s.clone())).collect()
+    }
+
+    #[test]
+    fn running_count_covers_only_active_statuses() {
+        let map = sessions(&[
+            ("a", SessionStatus::Running),
+            ("b", SessionStatus::Starting),
+            ("c", SessionStatus::WaitingApproval),
+            ("d", SessionStatus::Restarting),
+            ("e", SessionStatus::Stopped),
+            ("f", SessionStatus::Complete),
+            ("g", SessionStatus::Error),
+        ]);
+        assert_eq!(count_running_sessions(&map, None), 4);
+    }
+
+    #[test]
+    fn reactivated_session_does_not_count_itself() {
+        let map = sessions(&[("a", SessionStatus::Running), ("b", SessionStatus::Running)]);
+        let b = SessionId("b".to_string());
+        // max 2：a、b 都在跑，b 自己再激活一次不受自己占用名额的影响
+        assert_eq!(count_running_sessions(&map, Some(&b)), 1);
+        assert!(check_session_capacity(&map, Some(&b), 2).is_ok());
+        // 第三个会话就没有名额了
+        assert!(check_session_capacity(&map, None, 2).is_err());
+    }
+
+    #[test]
+    fn limit_error_carries_running_and_max_and_maps_to_429() {
+        let map = sessions(&[("a", SessionStatus::Running), ("b", SessionStatus::WaitingApproval)]);
+        let err = check_session_capacity(&map, None, 2).unwrap_err();
+        let limit = err.downcast_ref::<SessionLimitError>().expect("must be SessionLimitError");
+        assert_eq!(limit.running, 2);
+        assert_eq!(limit.max, 2);
+        assert_eq!(crate::api::sessions::status_for_session_error(&err), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert!(limit.to_string().contains("2/2"), "{limit}");
+    }
+
+    #[test]
+    fn freed_slot_lets_the_next_session_start() {
+        // 用户的心智模型：配置 2 = 同时激活 2 个；停掉一个就能再起一个
+        let mut map = sessions(&[
+            ("a", SessionStatus::Running),
+            ("b", SessionStatus::Running),
+            ("c", SessionStatus::Stopped),
+        ]);
+        assert!(check_session_capacity(&map, None, 2).is_err());
+        map.insert(info("a", SessionStatus::Stopped).0, info("a", SessionStatus::Stopped).1);
+        assert!(check_session_capacity(&map, None, 2).is_ok());
     }
 }
