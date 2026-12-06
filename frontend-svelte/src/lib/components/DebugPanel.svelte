@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte'
-  import { wsSessionMessages } from '$lib/stores/session'
+  import { wsSessionMessages, setWSDebugCapture } from '$lib/stores/session'
   import debugIcon from '../../assets/debug-icon.svg'
 
   interface Props {
@@ -29,6 +29,14 @@
 
   // Read messages directly from the WS-only store — no HTTP history
   const messages = $derived(sessionKey ? $wsSessionMessages.get(sessionKey) || [] : [])
+
+  // Frames are only kept while the panel is expanded to read them
+  $effect(() => {
+    const key = sessionKey
+    if (!isOpen || isMinimized) return
+    setWSDebugCapture(key, true)
+    return () => setWSDebugCapture(key, false)
+  })
 
   // --- Drag handlers ---
 

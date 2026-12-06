@@ -221,6 +221,15 @@ auto_config_update = true
 [changelog]
 password = "..."     # password gate for /changelog (independent of login)
 
+[memory]
+# Browser-side conversation buffer budget (served to the frontend via /api/settings).
+# Each session keeps only its most recent messages; older ones are trimmed and can
+# be scrolled back in from the history API at any time.
+max_messages_per_session = 2000   # the session being viewed gets 4x
+max_mib_per_session = 24          # estimated payload size, 4x while viewed
+idle_minutes = 60                 # drop a switched-away session's buffer after N minutes (0 = never)
+max_inactive_sessions = 6         # keep at most N switched-away session buffers
+
 [git.issue]
 url = "https://git.example.com"
 token = "..."

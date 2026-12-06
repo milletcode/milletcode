@@ -182,7 +182,9 @@
     "subscribe": "Subscribe",
     "appendQuestion": "Append",
     "appendQuestionHint": "Send to the running agent without interrupting it",
-    "agentWorking": "Agent is working hard"
+    "agentWorking": "Agent is working hard",
+    "backToBottom": "Back to bottom",
+    "historyCapReached": "Display limit reached: older messages are kept, but not shown in this tab."
   },
   "settings": {
     "title": "Settings",

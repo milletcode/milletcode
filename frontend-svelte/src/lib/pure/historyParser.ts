@@ -1,5 +1,9 @@
 import type { HistoryMessage } from '../stores/session'
 
+// Records with neither a uuid nor a seq get a running number instead. It
+// counts over the whole page load, so two pages never share an id.
+let fallbackCounter = 0
+
 /**
  * Parse flattened history messages from HTTP API into structured HistoryMessage objects.
  *
@@ -13,7 +17,6 @@ import type { HistoryMessage } from '../stores/session'
  */
 export function parseFlattenedHistory(messages: HistoryMessage[]): HistoryMessage[] {
   const result: HistoryMessage[] = []
-  let fallbackCounter = 0
 
   for (const msg of messages) {
     const parsed = parseMessage(msg, () => `hist-${fallbackCounter++}`)
@@ -147,9 +150,14 @@ function parseMessage(msg: HistoryMessage, fallbackId: () => string): HistoryMes
   // Sort again after adding text blocks
   matches.sort((a, b) => a.start - b.start)
 
-  // Convert matches to HistoryMessage objects
+  // Convert matches to HistoryMessage objects. Blocks of a record share its
+  // `seq`, and take their id from it when the record has no uuid.
   for (const m of matches) {
-    const blockId = msg.uuid ? `${msg.uuid}-${blockIndex}` : fallbackId()
+    const blockId = msg.uuid
+      ? `${msg.uuid}-${blockIndex}`
+      : msg.seq !== undefined
+        ? `hist-${msg.seq}-${blockIndex}`
+        : fallbackId()
     blockIndex++
 
     if (m.type === 'text') {
@@ -161,6 +169,7 @@ function parseMessage(msg: HistoryMessage, fallbackId: () => string): HistoryMes
         uuid: msg.uuid,
         parentUuid: msg.parentUuid,
         userType: msg.userType,
+        seq: msg.seq,
         id: blockId,
         done: true,
       })
@@ -173,6 +182,7 @@ function parseMessage(msg: HistoryMessage, fallbackId: () => string): HistoryMes
         uuid: msg.uuid,
         parentUuid: msg.parentUuid,
         userType: msg.userType,
+        seq: msg.seq,
         id: blockId,
         done: true,
       })
@@ -185,6 +195,7 @@ function parseMessage(msg: HistoryMessage, fallbackId: () => string): HistoryMes
         uuid: msg.uuid,
         parentUuid: msg.parentUuid,
         userType: msg.userType,
+        seq: msg.seq,
         id: blockId,
         done: true,
         toolName: m.name,
@@ -199,6 +210,7 @@ function parseMessage(msg: HistoryMessage, fallbackId: () => string): HistoryMes
         uuid: msg.uuid,
         parentUuid: msg.parentUuid,
         userType: msg.userType,
+        seq: msg.seq,
         id: blockId,
         done: true,
         toolUseId: m.id,
@@ -213,6 +225,7 @@ function parseMessage(msg: HistoryMessage, fallbackId: () => string): HistoryMes
         uuid: msg.uuid,
         parentUuid: msg.parentUuid,
         userType: msg.userType,
+        seq: msg.seq,
         id: blockId,
         done: true,
         toolName: 'AskUserQuestion',
@@ -226,7 +239,7 @@ function parseMessage(msg: HistoryMessage, fallbackId: () => string): HistoryMes
     return [
       {
         ...msg,
-        id: msg.uuid ? `${msg.uuid}-0` : fallbackId(),
+        id: msg.uuid ? `${msg.uuid}-0` : msg.seq !== undefined ? `hist-${msg.seq}-0` : fallbackId(),
         done: true,
       },
     ]

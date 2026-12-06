@@ -389,6 +389,9 @@ pub struct HistoryQuery {
     pub offset: Option<usize>,
     /// Max messages to return (default 50)
     pub limit: Option<usize>,
+    /// Page backwards from this stable record cursor (`seq` of the oldest
+    /// message the caller still holds) instead of counting from the end
+    pub before_seq: Option<u64>,
 }
 
 /// Read conversation history from Claude's JSONL file — GET /api/sessions/{org}/{project}/{agent_name}/{session_name}/history
@@ -400,6 +403,7 @@ pub async fn get_session_history(
 ) -> impl IntoResponse {
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(50);
+    let before_seq = query.before_seq;
 
     // Build composite key from path parameters
     let composite_key = format!("{}/{}/{}/{}", org, project, agent_name, session_name);
@@ -409,7 +413,7 @@ pub async fn get_session_history(
     // via project_manager.get_by_id() so read_session_history gets the filesystem path.
     let project_path = state.session_manager.resolve_project_path(&composite_key);
 
-    match state.session_manager.read_session_history(&composite_key, project_path.as_ref(), offset, limit).await {
+    match state.session_manager.read_session_history(&composite_key, project_path.as_ref(), offset, limit, before_seq).await {
         Ok(history) => (StatusCode::OK, Json(history)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }

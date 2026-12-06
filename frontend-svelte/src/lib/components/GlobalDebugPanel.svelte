@@ -5,6 +5,8 @@
   import DebugToggle from './debug/DebugToggle.svelte'
   import debugIcon from '../../assets/debug-icon.svg'
   import { apiFetch } from '$lib/api'
+  import { getMemoryReport } from '$lib/memoryBudget'
+  import { formatMemoryReport } from '$lib/pure/memoryBudget'
 
   interface AgentProcess {
     pid: string
@@ -48,6 +50,7 @@
   // 自定义图标（/api/config/debug-icon）加载失败时落回内置开源 SVG
   let iconFallback = $state(false)
   let psData = $state<PsData | null>(null)
+  let memoryReport = $state('')
   let systemLogWindow = $state<SystemLogWindowData | null>(null)
   let textFormatterWindow = $state<TextFormatterWindowData | null>(null)
   let topZIndex = $state(75)
@@ -112,6 +115,11 @@
         killGroup = false
       }
     } catch {}
+  }
+
+  function refreshLive() {
+    fetchPs()
+    memoryReport = formatMemoryReport(getMemoryReport())
   }
 
   function openKillConfirm(entry: AgentProcess) {
@@ -347,11 +355,11 @@
     }
   })
 
-  // Auto-refresh PS when panel is open
+  // Auto-refresh PS and the memory report while the panel is open
   $effect(() => {
     if (open) {
-      fetchPs()
-      psInterval = setInterval(fetchPs, 5000)
+      refreshLive()
+      psInterval = setInterval(refreshLive, 5000)
     } else {
       if (psInterval) clearInterval(psInterval)
     }
@@ -568,6 +576,14 @@
             <pre class="mt-2 text-xs text-gray-500 bg-gray-800/30 rounded-lg p-3 overflow-x-auto whitespace-pre-wrap">{psData.raw}</pre>
           </details>
         {/if}
+
+        <!-- Memory Section -->
+        <section>
+          <h3 class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
+            Memory
+          </h3>
+          <pre class="text-[10px] text-gray-400 bg-gray-800/30 rounded-lg p-3 overflow-auto whitespace-pre-wrap break-all max-h-48">{memoryReport}</pre>
+        </section>
 
         <!-- System Log Section -->
         <section>

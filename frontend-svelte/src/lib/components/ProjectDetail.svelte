@@ -2,7 +2,7 @@
   import { onMount } from 'svelte'
   import { _ } from 'svelte-i18n'
   import { projects, fetchProjects, setActiveProject } from '$lib/stores/project'
-  import { sessions, setSessions, setActiveSession } from '$lib/stores/session'
+  import { sessions, setSessions, setActiveSession, releaseSession } from '$lib/stores/session'
   import { subscribeSession } from '$lib/wsPool'
   import SessionRow from './SessionRow.svelte'
   import AgentSelect from './AgentSelect.svelte'
@@ -110,6 +110,7 @@
     if (parts.length !== 4) return
     try {
       await apiFetch(`/api/sessions/${parts.join('/')}`, { method: 'DELETE' })
+      releaseSession(key)
       await loadSessions()
     } catch (e) {
       console.error('Failed to delete session:', e)

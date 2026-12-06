@@ -2,8 +2,8 @@ name: CI
 
 on:
   push:
-    # feat/** 分支 push 自跑测试（不打包）；打包由 build job 的 if 门控到 main/staging
-    branches: [main, staging, "feat/**"]
+    # feat/**、bugfix/** 分支 push 自跑测试（不打包）；打包由 build job 的 if 门控到 main/staging
+    branches: [main, staging, "feat/**", "bugfix/**"]
   pull_request:
     branches: [main, staging]
   # 手动触发：任意分支点按钮跑测试，不必动主干分支
@@ -64,6 +64,8 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
+      # 纯函数单测（vitest，node 环境，不加载 svelte 插件）
+      - run: npm test
       # build 内含 svelte-check + vite build
       - run: npm run build
 

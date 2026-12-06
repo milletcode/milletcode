@@ -14,8 +14,8 @@
 
 <div class="space-y-3">
   {#each messages as displayMsg, idx (displayMsg.msg.id || displayMsg.msg.uuid || `idx-${idx}`)}
-    <div class="message-item">
-      <Message {displayMsg} {viewMode} {sessionId} />
+    <div class="message-item" data-id={displayMsg.msg.id}>
+      <Message {displayMsg} {viewMode} {sessionId} streamingBadge={idx === messages.length - 1} />
     </div>
   {/each}
 

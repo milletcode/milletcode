@@ -2,6 +2,15 @@
 
 Milletcode® multi-agent scheduling platform — every step forward, written down here. The Chinese edition lives in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## Unreleased
+
+- **Long sessions stay fast**: a conversation with thousands of messages opens as quickly as a fresh one — the page shows the most recent part and picks up earlier messages only as you scroll up; what the page holds onto is now bounded, so it no longer piles up the longer it stays open.
+- **Scrolling back through older messages is smoother**: reaching the top loads earlier messages on its own and keeps your reading place steady; a new "Back to bottom" button in the corner of the chat area takes you straight to the newest message.
+- **Reading older messages while the agent works is steadier**: scroll up during a reply and messages no longer jump, duplicate, or go missing. Leaving a session while the agent is replying and coming back to it keeps everything the page had already received, and a message sent from the page is never listed twice. After a brief network drop and reconnect, no "replying" marker is left behind either.
+- **A more accurate replying marker**: only the last message carries it while the agent is replying, and it clears once the reply ends instead of lingering on every message.
+- **Very long content is shortened for display**: a single overly long message is cut for display with a note of its original length, keeping the page light.
+- **Resource use you can tune**: the configuration file gains a resource section, where you set how much each session keeps and how long an idle one is held.
+
 ## v0.12.1
 
 - **No agents left running after a restart**: when Milletcode stops or restarts, every running agent now shuts down cleanly; and anything left behind by an unexpected exit is cleaned up automatically the next time it starts — remote environments included.

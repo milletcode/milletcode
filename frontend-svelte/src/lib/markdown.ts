@@ -17,7 +17,7 @@ export const md: MarkdownIt = new MarkdownIt({
         // fall through
       }
     }
-    return '<pre class="hljs"><code>' + MarkdownIt().utils.escapeHtml(str) + '</code></pre>'
+    return '<pre class="hljs"><code>' + md.utils.escapeHtml(str) + '</code></pre>'
   }
 })
 
@@ -45,5 +45,5 @@ export function highlightCode(code: string, lang: string): string {
       // fall through
     }
   }
-  return MarkdownIt().utils.escapeHtml(code)
+  return md.utils.escapeHtml(code)
 }

@@ -735,6 +735,52 @@ pub struct DebugConfig {
     pub icon_path: Option<String>,
 }
 
+/// `[memory]` section — 浏览器侧会话消息缓冲的预算。前端经 /api/settings 读取：
+/// 每个会话只保留最近的消息，超限从最早一端裁掉（被裁的记录可随时从历史
+/// 接口按游标加载回来）；切走的会话缓冲闲置到时后整体释放。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryConfig {
+    /// 单个会话保留的消息条数上限（正在查看的会话放宽到 4 倍）。
+    #[serde(default = "default_memory_max_messages")]
+    pub max_messages_per_session: u32,
+    /// 单个会话保留的消息估算体积上限（MiB，正在查看的会话同样放宽 4 倍）。
+    #[serde(default = "default_memory_max_mib")]
+    pub max_mib_per_session: u32,
+    /// 切走的会话缓冲闲置多少分钟后释放；0 = 不按时间释放。
+    #[serde(default = "default_memory_idle_minutes")]
+    pub idle_minutes: u32,
+    /// 最多同时保留多少个切走的会话缓冲，超出时释放最久未看的。
+    #[serde(default = "default_memory_max_inactive")]
+    pub max_inactive_sessions: u32,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            max_messages_per_session: default_memory_max_messages(),
+            max_mib_per_session: default_memory_max_mib(),
+            idle_minutes: default_memory_idle_minutes(),
+            max_inactive_sessions: default_memory_max_inactive(),
+        }
+    }
+}
+
+fn default_memory_max_messages() -> u32 {
+    2000
+}
+
+fn default_memory_max_mib() -> u32 {
+    24
+}
+
+fn default_memory_idle_minutes() -> u32 {
+    60
+}
+
+fn default_memory_max_inactive() -> u32 {
+    6
+}
+
 pub(crate) fn default_skills_history_count() -> u32 {
     100
 }
@@ -836,6 +882,8 @@ pub struct Config {
     pub debug: DebugConfig,
     #[serde(default)]
     pub changelog: ChangelogConfig,
+    #[serde(default)]
+    pub memory: MemoryConfig,
     /// 保护模式（默认开）：开启时系统配置接口不输出 ssh / auth / discovery_paths
     /// 等敏感段，前端也隐藏对应板块。
     #[serde(default = "default_true")]
@@ -857,6 +905,7 @@ impl Default for Config {
             skills: SkillsConfig::default(),
             debug: DebugConfig::default(),
             changelog: ChangelogConfig::default(),
+            memory: MemoryConfig::default(),
             protect_mode: true,
         }
     }
@@ -1388,6 +1437,31 @@ release_channel = "alpha""#)
         let cfg: Config = toml::from_str("").unwrap();
         assert!(cfg.git.issue.url.is_empty());
         assert!(cfg.git.issue.token.is_empty());
+    }
+
+    #[test]
+    fn memory_section_defaults_when_missing() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.memory, MemoryConfig::default());
+        assert_eq!(cfg.memory.max_messages_per_session, 2000);
+        assert_eq!(cfg.memory.max_mib_per_session, 24);
+        assert_eq!(cfg.memory.idle_minutes, 60);
+        assert_eq!(cfg.memory.max_inactive_sessions, 6);
+    }
+
+    #[test]
+    fn memory_section_parses_explicit_values_and_round_trips() {
+        // 部分字段显式配置，其余取默认；idle_minutes = 0 是合法值（不按时间释放）
+        let cfg: Config =
+            toml::from_str("[memory]\nmax_messages_per_session = 300\nidle_minutes = 0\n").unwrap();
+        assert_eq!(cfg.memory.max_messages_per_session, 300);
+        assert_eq!(cfg.memory.idle_minutes, 0);
+        assert_eq!(cfg.memory.max_mib_per_session, 24);
+        assert_eq!(cfg.memory.max_inactive_sessions, 6);
+
+        // /api/settings 整体序列化 Config 下发，写回再读不能丢值
+        let round: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(round.memory, cfg.memory);
     }
 
     #[test]

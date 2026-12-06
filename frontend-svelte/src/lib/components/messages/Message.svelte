@@ -10,9 +10,10 @@
     displayMsg: DisplayMessage
     viewMode?: ViewMode
     sessionId?: string
+    streamingBadge?: boolean
   }
 
-  let { displayMsg, viewMode = 'detailed', sessionId = '' }: Props = $props()
+  let { displayMsg, viewMode = 'detailed', sessionId = '', streamingBadge = false }: Props = $props()
 
   // Tool messages are identified by toolName or toolUseId fields
   const isToolMessage = $derived(displayMsg.msg.toolName || displayMsg.msg.toolUseId)
@@ -26,5 +27,5 @@
 {:else if displayMsg.msg.role === 'user'}
   <UserMessage message={displayMsg.msg} />
 {:else if displayMsg.msg.role === 'assistant'}
-  <AssistantMessage message={displayMsg.msg} {viewMode} />
+  <AssistantMessage message={displayMsg.msg} {viewMode} {streamingBadge} />
 {/if}

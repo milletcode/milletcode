@@ -1,5 +1,6 @@
 import {
   setWSMessageHandler,
+  setWSReconnectHandler,
   subscribeSession,
   unsubscribeSession,
   initWebSocket,
@@ -8,6 +9,8 @@ import {
 import {
   appendSessionMessage,
   appendWSMessage,
+  finalizeProjectLive,
+  finalizeSessionMessages,
   updateSessionStatus,
   setTurnComplete,
   type HistoryMessage,
@@ -27,7 +30,10 @@ import { notifyAttention } from './attention'
  */
 export function initBridge() {
   setWSMessageHandler(handleWSMessage)
+  setWSReconnectHandler(finalizeProjectLive)
 }
+
+const unhandledTypes = new Set<string>()
 
 function handleWSMessage(msg: any) {
   const sessionId = msg.session_id
@@ -161,6 +167,8 @@ function handleWSMessage(msg: any) {
     case 'session_status': {
       // Session status change (backend sends "session_status" via snake_case serde)
       updateSessionStatus(sessionId, msg.status)
+      // Nothing is streaming any more once the process is down
+      if (msg.status === 'stopped' || msg.status === 'error') finalizeSessionMessages(sessionId)
       break
     }
 
@@ -264,6 +272,7 @@ function handleWSMessage(msg: any) {
       // event (crash / provider error) — mirror that so the live badge matches
       // what a fresh page load would read from the record.
       updateSessionStatus(sessionId, 'error')
+      finalizeSessionMessages(sessionId)
       addNotification({
         id: `error-${sessionId}-${Date.now()}`,
         level: 'error',
@@ -289,6 +298,8 @@ function handleWSMessage(msg: any) {
       // Stale request_ids must not block a resumed session's fresh ones
       removeApproval(sessionId)
       removeUserQuestion(sessionId)
+      // The restarted process never sends the end of the interrupted turn
+      finalizeSessionMessages(sessionId)
       setTurnComplete(sessionId, false)
       break
     }
@@ -307,7 +318,11 @@ function handleWSMessage(msg: any) {
     }
 
     default:
-      console.log('[WS Bridge] Unhandled message type:', msg.type, msg)
+      // Once per type: logging each frame would keep every payload pinned by the console
+      if (!unhandledTypes.has(msg.type)) {
+        unhandledTypes.add(msg.type)
+        console.debug('[WS Bridge] Unhandled message type:', msg.type, msg)
+      }
   }
 }
 

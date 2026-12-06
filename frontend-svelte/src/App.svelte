@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { _ } from 'svelte-i18n'
   import { initBridge } from '$lib/wsBridge'
+  import { initMemoryBudget } from '$lib/memoryBudget'
   import { subscribeWSStatus, initGlobalWebSocket, GLOBAL_WS_KEY } from '$lib/wsPool'
   import { fetchPending } from '$lib/stores/approval'
   import { initAttention, setAttentionRoute } from '$lib/attention'
@@ -27,6 +28,9 @@
   onMount(() => {
     // Initialize WebSocket bridge
     initBridge()
+
+    // Session buffers keep to the [memory] budget; idle ones are released
+    initMemoryBudget()
 
     // Broadcast-only connection: keeps approvals/questions/turn-end markers
     // flowing on pages that hold no per-project session connection

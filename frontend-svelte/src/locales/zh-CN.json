@@ -182,7 +182,9 @@
     "subscribe": "订阅",
     "appendQuestion": "追加提问",
     "appendQuestionHint": "发送给正在运行的智能体，不打断当前任务",
-    "agentWorking": "Agent 正在全力执行"
+    "agentWorking": "Agent 正在全力执行",
+    "backToBottom": "返回底部",
+    "historyCapReached": "已达到显示上限：更早的消息仍然保留，只是不再在这个页面里展示。"
   },
   "settings": {
     "title": "设置",

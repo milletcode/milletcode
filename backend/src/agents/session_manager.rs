@@ -1541,15 +1541,17 @@ impl SessionManager {
     }
 
     /// Read conversation history from Claude's JSONL file with pagination.
-    /// Returns messages newest-first (most recent at index 0).
+    /// Returns one page in chronological order.
     /// `session_id` is the composite key; we look up claude_session_id (UUID) from redb
     /// because Claude CLI stores JSONL files by UUID.
+    /// `before_seq` pages backwards from a stable record cursor instead of `offset`.
     pub async fn read_session_history(
         &self,
         session_id: &str,
         project_path: Option<&ProjectPath>,
         offset: usize,
         limit: usize,
+        before_seq: Option<u64>,
     ) -> Result<HistoryResponse> {
         // Strip the "keyword:" prefix so the JSONL slug matches what Claude CLI
         // actually writes (~/.claude/projects/{abs_path_slug}/). Same convention
@@ -1586,10 +1588,10 @@ impl SessionManager {
             // 即时生效；meta 行只是该 turn 当时的模型，切换后可能滞后）。上游纯对话
             // turn 不落 meta（smartcode#7），record 缺失时再回退 meta。
             let mut resp = if is_remote {
-                self.read_remote_smartcode_history(project_path, &millet_path, offset, limit)
+                self.read_remote_smartcode_history(project_path, &millet_path, offset, limit, before_seq)
                     .await?
             } else {
-                read_smartcode_session_history(&millet_path, offset, limit)?
+                read_smartcode_session_history(&millet_path, offset, limit, before_seq)?
             };
             if let Some(m) = record.as_ref().and_then(|r| r.model.clone()) {
                 resp.model = Some(m);
@@ -1605,10 +1607,10 @@ impl SessionManager {
                 .and_then(|r| r.claude_session_id.clone())
                 .unwrap_or_default();
             let mut resp = if is_remote {
-                self.read_remote_codex_history(project_path, &rollout_path, offset, limit)
+                self.read_remote_codex_history(project_path, &rollout_path, offset, limit, before_seq)
                     .await?
             } else {
-                read_codex_session_history(&rollout_path, offset, limit)?
+                read_codex_session_history(&rollout_path, offset, limit, before_seq)?
             };
             // record.model（config_changed 持久化）优先于 rollout turn_context
             if let Some(m) = record.as_ref().and_then(|r| r.model.clone()) {
@@ -1620,11 +1622,11 @@ impl SessionManager {
         if is_remote {
             let agent_id = record.as_ref().map(|r| r.agent_id.clone()).unwrap_or_default();
             return self
-                .read_remote_jsonl_history(project_path, &agent_id, &uuid_for_history, offset, limit)
+                .read_remote_jsonl_history(project_path, &agent_id, &uuid_for_history, offset, limit, before_seq)
                 .await;
         }
 
-        read_jsonl_history(&uuid_for_history, &working_dir, offset, limit)
+        read_jsonl_history(&uuid_for_history, &working_dir, offset, limit, before_seq)
     }
 
     /// Read conversation history from a remote host over SFTP.
@@ -1641,6 +1643,7 @@ impl SessionManager {
         session_uuid: &str,
         offset: usize,
         limit: usize,
+        before_seq: Option<u64>,
     ) -> Result<HistoryResponse> {
         let ctx = self.build_runtime_context(project_path, agent_id);
         let ssh_runtime = SshRuntime::connect(&ctx).await?;
@@ -1661,7 +1664,7 @@ impl SessionManager {
             if sftp.exists(&candidate).await? {
                 let content = sftp.read_to_string(&candidate).await?;
                 tracing::info!(path = %candidate, %session_uuid, "read remote session history over SFTP");
-                return parse_jsonl_history(&content, offset, limit);
+                return parse_jsonl_history(&content, offset, limit, before_seq);
             }
         }
 
@@ -1678,6 +1681,7 @@ impl SessionManager {
         session_path: &str,
         offset: usize,
         limit: usize,
+        before_seq: Option<u64>,
     ) -> Result<HistoryResponse> {
         let ctx = self.build_runtime_context(project_path, "smartcode");
         let ssh_runtime = SshRuntime::connect(&ctx).await?;
@@ -1687,7 +1691,7 @@ impl SessionManager {
         match sftp.read_to_string(session_path).await {
             Ok(content) => {
                 tracing::info!(path = %session_path, "read remote millet session history over SFTP");
-                parse_smartcode_history(&content, offset, limit)
+                parse_smartcode_history(&content, offset, limit, before_seq)
             }
             Err(e) => {
                 tracing::debug!(path = %session_path, error = %e, "remote millet JSONL unreadable");
@@ -1705,6 +1709,7 @@ impl SessionManager {
         session_path: &str,
         offset: usize,
         limit: usize,
+        before_seq: Option<u64>,
     ) -> Result<HistoryResponse> {
         let ctx = self.build_runtime_context(project_path, "codex");
         let ssh_runtime = SshRuntime::connect(&ctx).await?;
@@ -1714,7 +1719,7 @@ impl SessionManager {
         match sftp.read_to_string(session_path).await {
             Ok(content) => {
                 tracing::info!(path = %session_path, "read remote codex rollout history over SFTP");
-                parse_codex_history(&content, offset, limit)
+                parse_codex_history(&content, offset, limit, before_seq)
             }
             Err(e) => {
                 tracing::debug!(path = %session_path, error = %e, "remote codex rollout unreadable");

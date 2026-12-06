@@ -2,7 +2,7 @@
   import { onMount } from 'svelte'
   import { _ } from 'svelte-i18n'
   import { StopCircle, Play, RefreshCw, Trash2 } from 'lucide-svelte'
-  import { sessions, fetchSessions, viewMode, setViewMode, type Session } from '$lib/stores/session'
+  import { sessions, fetchSessions, releaseSession, viewMode, setViewMode, type Session } from '$lib/stores/session'
   import SessionRow from '$lib/components/SessionRow.svelte'
 
   interface Props {
@@ -125,6 +125,7 @@
     if (parts.length !== 4) return
     try {
       await fetch(`/api/sessions/${parts.join('/')}`, { method: 'DELETE' })
+      releaseSession(key)
       await fetchSessions()
     } catch (e) {
       console.error('Failed to delete session:', e)

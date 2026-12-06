@@ -7,9 +7,11 @@
   interface Props {
     message: HistoryMessage
     viewMode?: ViewMode
+    /** Only the last message of the view wears the badge while it streams. */
+    streamingBadge?: boolean
   }
 
-  let { message, viewMode = 'detailed' }: Props = $props()
+  let { message, viewMode = 'detailed', streamingBadge = false }: Props = $props()
 
   const TRUNCATE_THRESHOLD = 500
 
@@ -166,7 +168,7 @@
         {#if message.isError}
           <span class="text-xs px-1.5 py-0.5 bg-red-900/50 text-red-400 rounded">Error</span>
         {/if}
-        {#if message.done === false}
+        {#if streamingBadge && message.done === false}
           <span class="text-xs px-1.5 py-0.5 bg-blue-900/50 text-blue-400 rounded animate-pulse">Streaming</span>
         {/if}
         <button

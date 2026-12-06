@@ -24,7 +24,6 @@ const wsPool = new Map<string, WebSocket>()
 const subscribedSets = new Map<string, Set<string>>()
 const statusMap = new Map<string, WSStatus>()
 const statusListeners = new Map<string, Set<StatusListener>>()
-const expectingReplay = new Map<string, Set<string>>()
 
 // Broadcast-only connection: /ws/global carries approvals/questions/turn-complete
 // to pages that hold no per-project connection. Distinct from the '__global__'
@@ -93,6 +92,20 @@ let onMessage: ((msg: any) => void) | null = null
 
 export function setWSMessageHandler(handler: (msg: any) => void) {
   onMessage = handler
+}
+
+// Called when a project connection reopens after a drop (set by the bridge).
+let onReconnect: ((projectKey: string) => void) | null = null
+
+export function setWSReconnectHandler(handler: (projectKey: string) => void) {
+  onReconnect = handler
+}
+
+// Inbound traffic since the last (re)connect, for the memory report.
+const transport = { frames: 0, bytes: 0, reconnects: 0 }
+
+export function getTransportStats(): { frames: number; bytes: number; reconnects: number } {
+  return { ...transport }
 }
 
 function setStatus(projectKey: string, status: WSStatus) {
@@ -194,12 +207,17 @@ function connectWithTicket(projectKey: string, ticket: string) {
   if (!subscribedSets.has(projectKey)) {
     subscribedSets.set(projectKey, new Set())
   }
-  if (!expectingReplay.has(projectKey)) {
-    expectingReplay.set(projectKey, new Set())
-  }
 
   ws.onopen = () => {
+    const attempt = reconnectAttempts.get(projectKey) ?? 0
     reconnectAttempts.delete(projectKey)
+    transport.frames = 0
+    transport.bytes = 0
+    // The broadcast-only channel carries no output, so it has nothing to close.
+    if (attempt > 0 && projectKey !== GLOBAL_WS_KEY) {
+      transport.reconnects += 1
+      onReconnect?.(projectKey)
+    }
     setStatus(projectKey, 'connected')
     // Re-subscribe sessions that were tracked before reconnect
     const subscribed = subscribedSets.get(projectKey) || new Set()
@@ -246,6 +264,8 @@ function connectWithTicket(projectKey: string, ticket: string) {
       // ignore parse errors
       return
     }
+    transport.frames += 1
+    transport.bytes += event.data.length
     if (onMessage) onMessage(msg)
   }
 }
@@ -290,13 +310,6 @@ export function subscribeSession(sessionId: string, projectKey: string) {
   const subscribed = subscribedSets.get(projectKey) || new Set()
   subscribedSets.set(projectKey, subscribed)
 
-  const replaySet = expectingReplay.get(projectKey) || new Set()
-  expectingReplay.set(projectKey, replaySet)
-
-  if (!subscribed.has(sessionId)) {
-    replaySet.add(sessionId)
-  }
-
   subscribed.add(sessionId)
 
   // If WS is already open, send subscribe immediately.
@@ -319,7 +332,6 @@ export function unsubscribeSession(sessionId: string, projectKey?: string) {
   if (!key) return
 
   subscribedSets.get(key)?.delete(sessionId)
-  expectingReplay.get(key)?.delete(sessionId)
 
   const ws = wsPool.get(key)
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -385,34 +397,9 @@ export function closeWebSocket(projectKey: string) {
     wsPool.delete(projectKey)
   }
   subscribedSets.delete(projectKey)
-  expectingReplay.delete(projectKey)
   statusMap.delete(projectKey)
   setStatus(projectKey, 'disconnected')
-}
-
-/**
- * Check if a session is expecting replay (first output after subscribe).
- * Returns true on first call (consuming the flag), false on subsequent calls.
- */
-export function consumeReplay(sessionId: string, projectKey?: string): boolean {
-  const key = projectKey || sessionToProject.get(sessionId)
-  if (!key) return false
-  const replaySet = expectingReplay.get(key)
-  if (replaySet && replaySet.has(sessionId)) {
-    replaySet.delete(sessionId)
-    return true
-  }
-  return false
-}
-
-/**
- * Clear replay flag for a session (e.g. on restart).
- */
-export function clearReplay(sessionId: string, projectKey?: string) {
-  const key = projectKey || sessionToProject.get(sessionId)
-  if (key) {
-    expectingReplay.get(key)?.delete(sessionId)
-  }
+  statusListeners.delete(projectKey)
 }
 
 /**

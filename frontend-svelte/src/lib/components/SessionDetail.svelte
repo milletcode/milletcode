@@ -1,8 +1,22 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte'
   import { _ } from 'svelte-i18n'
-  import { Terminal, Trash2 } from 'lucide-svelte'
-  import { sessionMessages, sessions, setSessionMessages, fetchSessions, turnComplete } from '$lib/stores/session'
+  import { ArrowDown, Terminal, Trash2 } from 'lucide-svelte'
+  import {
+    sessionMessages,
+    sessions,
+    setSessionMessages,
+    prependSessionMessages,
+    syncSessionHistory,
+    markSessionActive,
+    markSessionInactive,
+    releaseSession,
+    fetchSessions,
+    getCachedSession,
+    getSessionPaging,
+    turnComplete,
+    type HistoryMessage,
+  } from '$lib/stores/session'
   import { projects, fetchProjects } from '$lib/stores/project'
   import {
     subscribeSession,
@@ -10,7 +24,7 @@
     initWebSocket,
     getWSStatus,
   } from '$lib/wsBridge'
-  import { sendWSMessage, subscribeWSStatus } from '$lib/wsPool'
+  import { sendWSMessage } from '$lib/wsPool'
   import ThreadView from './ThreadView.svelte'
   import DebugPanel from './DebugPanel.svelte'
   import MessageInput from './MessageInput.svelte'
@@ -21,6 +35,8 @@
   import type { DisplayMessage } from '$lib/pure/messageFilter'
   import { filterAndBuildMessages, type ViewMode } from '$lib/pure/messageFilter'
   import { parseFlattenedHistory } from '$lib/pure/historyParser'
+  import { expandUp, messageKey, reframeWindow, tailWindow } from '$lib/pure/messageWindow'
+  import type { PagingState } from '$lib/pure/sessionBuffer'
 
   interface Props {
     params: Record<string, string>
@@ -29,12 +45,12 @@
 
   let { params, navigate }: Props = $props()
 
-  let isLoading = $state(true)
+  const NO_PAGING: PagingState = { hasMore: false, capped: false }
+
   let error = $state<string | null>(null)
   let isDebugMode = $state(false)
   let showDebugPanel = $state(false)
   let showFileBrowser = $state(false)
-  let autoScroll = $state(true)
   let gitStatus = $state<{ dirty: boolean; branch: string } | null>(null)
   let copied = $state<'web_id' | 'claude_id' | null>(null)
   let viewMode = $state<ViewMode>('detailed')
@@ -42,13 +58,21 @@
   /** Stop reasons that mean Claude finished its turn rather than pausing for a tool. */
   const TERMINAL_STOP_REASONS = new Set(['end_turn', 'stop_sequence', 'max_tokens'])
 
-  // History pagination state
-  let historyOffset = $state(0)
-  let historyHasMore = $state(false)
+  // Only the newest messages are rendered. The window follows the tail while
+  // the reader is at the bottom, freezes on the same messages once they
+  // scroll up, and grows upwards on demand.
+  let windowFrom = $state(0)
+  let windowTo = $state(0)
+  let following = $state(true)
+  /** Uncover the history that a page in flight adds above the window. */
+  let revealPending = false
   let isLoadingMore = $state(false)
-  // 首页历史渲染后需要"落定式"滚到底（见 scrollToBottomSettle）
-  let pendingSettleScroll = $state(false)
+  let loadFailed = $state(false)
+  let reachingTop = false
   const HISTORY_PAGE_SIZE = 50
+  /** The tail still has to settle on the bottom before the window follows it plainly. */
+  let settlePending = true
+  let settleRun = 0
 
   // The CLI ends an interrupted turn with a swallowed `result` line and an
   // "[Request interrupted by user]" user message — thread-based detection never
@@ -88,6 +112,30 @@
 
   // Get messages for this session
   const rawMessages = $derived(sessionKey ? $sessionMessages.get(sessionKey) || [] : [])
+
+  // A buffer kept from an earlier visit shows at once, before the newest page arrives
+  let initialLoadDone = $state(false)
+  const hasCachedMessages = $derived.by(() => {
+    void $sessionMessages
+    return sessionKey ? (getCachedSession(sessionKey)?.messages.length ?? 0) > 0 : false
+  })
+  const isLoading = $derived(!initialLoadDone && !hasCachedMessages)
+
+  // Older pages are asked for by the seq of the buffer's head record; the
+  // soft cap stops the asking.
+  const paging = $derived.by(() => {
+    void $sessionMessages
+    return sessionKey ? getSessionPaging(sessionKey) : NO_PAGING
+  })
+  const canLoadMore = $derived(paging.hasMore && paging.headSeq !== undefined && !paging.capped)
+
+  // The mounted session's buffer gets the larger cap; leaving marks it idle
+  $effect(() => {
+    const key = sessionKey
+    if (!key) return
+    markSessionActive(key)
+    return () => markSessionInactive(key)
+  })
 
   // Get session status
   const sessionStatus = $derived(currentSession?.status)
@@ -141,9 +189,48 @@
   // Filter and build display messages with requestAnimationFrame throttling
   let displayMessages = $state<DisplayMessage[]>([])
   let pendingRebuild: number | null = null
+  let lastViewMode: ViewMode = viewMode
+
+  /** The rendered slice of `displayMessages`. */
+  const windowedMessages = $derived(displayMessages.slice(windowFrom, windowTo))
+
+  /** Follow the newest messages again, and settle on the bottom once more:
+   *  messages rendered late (content-visibility) would otherwise leave the
+   *  reader short of it. */
+  function showTail() {
+    following = true
+    settlePending = true
+    const w = tailWindow(displayMessages.length)
+    windowFrom = w.from
+    windowTo = w.to
+  }
 
   function rebuildMessages() {
+    const head = displayMessages[windowFrom]
+    const headKey = head ? messageKey(head.msg) : undefined
+    const reveal = revealPending
+    const viewChanged = lastViewMode !== viewMode
+    revealPending = false
+    lastViewMode = viewMode
     displayMessages = filterAndBuildMessages(rawMessages, viewMode)
+    const w = reframeWindow(
+      displayMessages.map((d) => messageKey(d.msg)),
+      { from: windowFrom, to: windowTo },
+      headKey,
+      { following, viewChanged, reveal },
+    )
+    if (viewChanged) following = true
+    windowFrom = w.from
+    windowTo = w.to
+  }
+
+  /** Rebuild now rather than on the next animation frame (scroll compensation needs the DOM). */
+  function rebuildNow() {
+    if (pendingRebuild !== null) {
+      cancelAnimationFrame(pendingRebuild)
+      pendingRebuild = null
+    }
+    rebuildMessages()
   }
 
   // Throttle rebuilds with requestAnimationFrame
@@ -158,45 +245,47 @@
     }
   })
 
-  // Auto-scroll to bottom when new messages arrive
+  // Follow the newest messages while the reader is at the bottom. A session's
+  // first rendering settles over several frames (content-visibility lays
+  // messages out late), so it keeps following until the height is stable.
   $effect(() => {
-    if (autoScroll && displayMessages.length > 0) {
-      tick().then(() => {
-        if (pendingSettleScroll) {
-          pendingSettleScroll = false
-          scrollToBottomSettle()
-        } else {
-          scrollToBottom()
-        }
-      })
-    }
+    if (!following || windowedMessages.length === 0) return
+    tick().then(() => {
+      if (settlePending) {
+        settlePending = false
+        scrollToBottomSettle()
+      } else {
+        scrollToBottom()
+      }
+    })
   })
+
+  let messagesContainer = $state<HTMLDivElement>()
 
   // Flag to distinguish programmatic scroll from user scroll
   let isProgrammaticScroll = false
 
-  // Detect when user is manually scrolling to pause auto-scroll
+  // Scrolling up freezes the window on the same messages; coming back to the
+  // bottom follows the newest ones again.
   function handleScroll() {
     // Ignore scroll events triggered by our own scrollToBottom
     if (isProgrammaticScroll) return
 
-    const container = document.getElementById('messages-container')
+    const container = messagesContainer
     if (!container) return
 
     // Check if user is near the bottom (within 100px threshold)
     const isNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 100
 
-    // Disable auto-scroll if user scrolled up to read history
-    if (!isNearBottom) {
-      autoScroll = false
+    if (isNearBottom) {
+      if (!following) showTail()
     } else {
-      // Re-enable auto-scroll when user returns to bottom
-      autoScroll = true
+      following = false
     }
   }
 
   function scrollToBottom() {
-    const container = document.getElementById('messages-container')
+    const container = messagesContainer
     if (container) {
       isProgrammaticScroll = true
       container.scrollTop = container.scrollHeight
@@ -217,28 +306,145 @@
   // 分帧落定，一次性 scrollToBottom 会被后续布局顶离底部 —— 持续跟随滚动条
   // 直到高度稳定（或 1.5s 兜底超时）。
   function scrollToBottomSettle() {
-    const container = document.getElementById('messages-container')
+    const container = messagesContainer
     if (!container) return
+    const run = ++settleRun
     isProgrammaticScroll = true
     let lastHeight = -1
+    let lastTop = -1
     const startedAt = performance.now()
     const step = () => {
+      if (run !== settleRun) return
+      // The reader scrolled up meanwhile: stop pulling them back down.
+      if (lastTop >= 0 && container.scrollTop < lastTop - 2 && container.scrollHeight - container.scrollTop - container.clientHeight > 2) {
+        isProgrammaticScroll = false
+        following = false
+        return
+      }
       container.scrollTop = container.scrollHeight
+      lastTop = container.scrollTop
       const height = container.scrollHeight
       if (height !== lastHeight && performance.now() - startedAt < 1500) {
         lastHeight = height
         requestAnimationFrame(step)
       } else {
         isProgrammaticScroll = false
+        // A session short enough to show its top sentinel needs no scroll to load.
+        if (sentinelInView()) reachTop()
       }
     }
     requestAnimationFrame(step)
   }
 
-  // 顶部哨兵进入视口即加载上一页历史（替代手动「加载更多」按钮）
+  // Content added above the viewport pushes the reader down by the height it
+  // gains: move the scroll bar with it so they stay on the same messages.
+  async function keepScrollPosition(change: () => void) {
+    const container = messagesContainer
+    if (!container) return
+    const heightBefore = container.scrollHeight
+    const topBefore = container.scrollTop
+    change()
+    await tick()
+    container.scrollTop = topBefore + (container.scrollHeight - heightBefore)
+  }
+
+  /** Fetch the page of records older than the buffer's head; true when it added some. */
+  async function loadMoreHistory(): Promise<boolean> {
+    if (!sessionKey) return false
+    isLoadingMore = true
+    loadFailed = false
+    try {
+      const { apiFetch } = await import('$lib/api')
+      let parsed: HistoryMessage[] = []
+      let hasMore = false
+      for (let attempt = 0; ; attempt++) {
+        const headSeq = getSessionPaging(sessionKey).headSeq
+        if (headSeq === undefined) {
+          loadFailed = true
+          return false
+        }
+        const res = await apiFetch(
+          `/api/sessions/${sessionKey}/history?before_seq=${headSeq}&limit=${HISTORY_PAGE_SIZE}`,
+        )
+        if (!res.ok) {
+          loadFailed = true
+          return false
+        }
+        const history = await res.json()
+        // Live output may have trimmed the head while the page was in flight:
+        // one that no longer ends at the head would leave a gap.
+        if (getSessionPaging(sessionKey).headSeq === headSeq) {
+          parsed = parseFlattenedHistory(history.messages || [])
+          hasMore = history.has_more || false
+          break
+        }
+        if (attempt >= 2) {
+          loadFailed = true
+          return false
+        }
+      }
+      if (parsed.length === 0) {
+        prependSessionMessages(sessionKey, [], hasMore)
+        return false
+      }
+      await keepScrollPosition(() => {
+        revealPending = true
+        prependSessionMessages(sessionKey, parsed, hasMore)
+        rebuildNow()
+      })
+      return true
+    } catch (err) {
+      console.error('Failed to load more history:', err)
+      loadFailed = true
+      return false
+    } finally {
+      isLoadingMore = false
+    }
+  }
+
+  // The sentinel entering the viewport uncovers more messages: from the
+  // window first, then from the history API. One chain at a time: the
+  // observer and the settle loop may both report the sentinel in view.
+  async function reachTop() {
+    if (reachingTop || !messagesContainer) return
+    reachingTop = true
+    try {
+      // Short messages may leave the sentinel in view, and the observer only
+      // fires on a change: carry on from here.
+      while (sentinelInView()) {
+        if (windowFrom > 0) {
+          const w = expandUp({ from: windowFrom, to: windowTo })
+          await keepScrollPosition(() => {
+            windowFrom = w.from
+            windowTo = w.to
+          })
+        } else if (canLoadMore) {
+          if (!(await loadMoreHistory())) break
+        } else {
+          break
+        }
+      }
+    } finally {
+      reachingTop = false
+    }
+  }
+
+  function sentinelInView(): boolean {
+    const container = messagesContainer
+    const sentinel = container?.querySelector<HTMLElement>('[data-history-sentinel]')
+    return !!container && !!sentinel && sentinel.getBoundingClientRect().bottom > container.getBoundingClientRect().top
+  }
+
   function historySentinelAction(node: HTMLElement) {
+    let initial = true
     const io = new IntersectionObserver((entries) => {
-      if (entries[0].isIntersecting) loadMoreHistory()
+      // The first report only tells where the sentinel is before the page has
+      // scrolled to the bottom; loading waits for the reader to come up.
+      if (initial) {
+        initial = false
+        return
+      }
+      if (entries[0].isIntersecting) reachTop()
     })
     io.observe(node)
     return {
@@ -251,7 +457,7 @@
   onMount(async () => {
     if (!sessionKey || !projectKey) {
       error = 'Invalid session parameters'
-      isLoading = false
+      initialLoadDone = true
       return
     }
 
@@ -282,9 +488,6 @@
       } catch {}
     }
 
-    // Subscribe to WS status changes (for subscription tracking)
-    subscribeWSStatus(projectKey, () => {})
-
     try {
       await loadSession()
     } catch {}
@@ -295,7 +498,7 @@
   async function loadSession() {
     if (!sessionKey || !projectKey) return
     error = null
-    isLoading = true
+    initialLoadDone = false
     try {
       // Fetch session info to get status
       const { apiFetch } = await import('$lib/api')
@@ -314,17 +517,19 @@
         }
       }
 
-      // Fetch session history (first page)
+      // Fetch the newest page: it brings a buffer kept from an earlier visit
+      // up to date, or starts one.
       const res = await apiFetch(`/api/sessions/${sessionKey}/history?offset=0&limit=${HISTORY_PAGE_SIZE}`)
       if (!res.ok) {
         throw new Error(`Failed to fetch history: ${res.status}`)
       }
       const history = await res.json()
       const parsedMessages = parseFlattenedHistory(history.messages || [])
-      setSessionMessages(sessionKey, parsedMessages)
-      historyOffset = parsedMessages.length
-      historyHasMore = history.has_more || false
-      pendingSettleScroll = true
+      if (getCachedSession(sessionKey)?.messages.length) {
+        syncSessionHistory(sessionKey, parsedMessages, history.has_more || false)
+      } else {
+        setSessionMessages(sessionKey, parsedMessages, history.has_more || false)
+      }
 
       // Initialize WebSocket connection
       initWebSocket(projectKey)
@@ -342,11 +547,10 @@
 
       // Subscribe to session
       subscribeSession(sessionKey, projectKey)
-
-      isLoading = false
     } catch (e) {
       error = e instanceof Error ? e.message : 'Unknown error'
-      isLoading = false
+    } finally {
+      initialLoadDone = true
     }
   }
 
@@ -354,6 +558,7 @@
     if (pendingRebuild !== null) {
       cancelAnimationFrame(pendingRebuild)
     }
+    settleRun++
     if (sessionKey && projectKey) {
       unsubscribeSession(sessionKey, projectKey)
     }
@@ -377,52 +582,6 @@
         }
       }
     } catch {}
-  }
-
-  async function loadMoreHistory() {
-    if (!sessionKey || isLoadingMore || !historyHasMore) return
-
-    const container = document.getElementById('messages-container')
-    if (!container) return
-
-    // Record scroll position before loading
-    const scrollHeightBefore = container.scrollHeight
-    const scrollTopBefore = container.scrollTop
-
-    isLoadingMore = true
-    try {
-      const res = await fetch(`/api/sessions/${sessionKey}/history?offset=${historyOffset}&limit=${HISTORY_PAGE_SIZE}`)
-      if (res.ok) {
-        const history = await res.json()
-        const parsedMessages = parseFlattenedHistory(history.messages || [])
-
-        if (parsedMessages.length > 0) {
-          // Prepend older messages to existing ones
-          const currentMessages = $sessionMessages.get(sessionKey) || []
-          setSessionMessages(sessionKey, [...parsedMessages, ...currentMessages])
-          historyOffset += parsedMessages.length
-          historyHasMore = history.has_more || false
-
-          // Wait for DOM to update, then restore scroll position
-          await tick()
-          requestAnimationFrame(() => {
-            const scrollHeightAfter = container.scrollHeight
-            const heightDiff = scrollHeightAfter - scrollHeightBefore
-            // Adjust scrollTop to keep the same content visible
-            container.scrollTop = scrollTopBefore + heightDiff
-            // 视口还没被历史填满时继续接力加载：IntersectionObserver 对
-            // "哨兵持续可见"不会重新触发，只能手动续。
-            if (historyHasMore && container.scrollHeight <= container.clientHeight + 50) {
-              loadMoreHistory()
-            }
-          })
-        }
-      }
-    } catch (err) {
-      console.error('Failed to load more history:', err)
-    } finally {
-      isLoadingMore = false
-    }
   }
 
   async function copyToClipboard(text: string, type: 'web_id' | 'claude_id') {
@@ -472,7 +631,8 @@
         method: 'DELETE',
       })
       if (res.ok) {
-        // Refresh sessions list from server, then navigate back
+        // The records are gone: drop the cached copy too, then go back to the list
+        releaseSession(sessionKey)
         await fetchSessions()
         navigate('/sessions')
       } else {
@@ -754,14 +914,43 @@
         <pre class="text-xs text-red-300/90 whitespace-pre-wrap break-all max-h-40 overflow-auto font-mono">{currentSession.last_error}</pre>
       </div>
     {/if}
-    <div class="flex-1 overflow-auto pb-4" id="messages-container" onscroll={handleScroll}>
-      <!-- 顶部哨兵：滚到顶自动加载更早的历史 -->
-      {#if historyHasMore}
-        <div use:historySentinelAction class="flex justify-center py-3 text-xs text-gray-500">
-          {#if isLoadingMore}{$_('common.loading')}{/if}
+    <div class="relative flex-1 min-h-0 flex flex-col">
+      <div
+        class="flex-1 min-h-0 overflow-auto pb-4"
+        id="messages-container"
+        bind:this={messagesContainer}
+        onscroll={handleScroll}
+      >
+        {#if paging.hasMore && paging.capped}
+          <div class="flex justify-center py-3 text-xs text-gray-500">{$_('sessions.historyCapReached')}</div>
+        {/if}
+        <!-- 顶部哨兵：滚到上方先露出窗口外的消息，到头后再向历史接口取上一页。
+             高度固定（加载中也是），前插消息时的滚动补偿才不会被它的伸缩带偏 -->
+        <div
+          use:historySentinelAction
+          data-history-sentinel
+          class="h-8 flex items-center justify-center text-xs text-gray-500 {windowFrom > 0 || canLoadMore ? '' : 'invisible'}"
+        >
+          {#if loadFailed}
+            <button type="button" onclick={() => reachTop()} class="hover:text-gray-300 underline underline-offset-2">
+              {$_('connection.retry')}
+            </button>
+          {:else if isLoadingMore}
+            {$_('common.loading')}
+          {/if}
         </div>
+        <ThreadView messages={windowedMessages} {viewMode} sessionId={sessionKey || ''} isStreaming={isAgentStreaming && following} />
+      </div>
+      <!-- 聊天区右下角：只在离开底部后出现 -->
+      {#if !following}
+        <button
+          onclick={showTail}
+          class="absolute bottom-3 right-3 flex items-center gap-1 px-3 py-1.5 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded-full text-xs text-gray-300 shadow-lg transition-colors"
+        >
+          <ArrowDown class="w-3.5 h-3.5" />
+          {$_('sessions.backToBottom')}
+        </button>
       {/if}
-      <ThreadView messages={displayMessages} {viewMode} sessionId={sessionKey || ''} isStreaming={isAgentStreaming} />
     </div>
 
     <!-- Chat input or Start Agent dialog -->

@@ -19,6 +19,12 @@ pub struct HistoryMessage {
     #[serde(rename = "parentUuid")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_uuid: Option<String>,
+    /// Stable cursor: the record's position in chronological order, counted
+    /// from the oldest record of an append-only file. The frontend pages
+    /// backwards from a `seq` it already holds, so records it dropped from its
+    /// buffer can be fetched again without offset drift.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 /// Paginated history response
@@ -37,29 +43,32 @@ pub struct HistoryResponse {
 /// Path: ~/.claude/projects/{working_dir.replace('/', '-')}/{session_uuid}.jsonl
 ///
 /// `offset` = number of messages from the end to skip (0 = most recent first)
+/// `before_seq` = page backwards from a stable cursor instead of `offset`
 /// `limit` = max messages to return
-/// Returns newest messages first (reversed chronological order).
+/// Returns a page in chronological order plus `has_more`.
 pub fn read_session_history(
     session_uuid: &str,
     working_dir: &str,
     offset: usize,
     limit: usize,
+    before_seq: Option<u64>,
 ) -> Result<HistoryResponse> {
     let path = jsonl_path(session_uuid, working_dir)?;
     if !path.exists() {
-        return Ok(HistoryResponse {
-            messages: Vec::new(),
-            has_more: false,
-            model: None,
-        });
+        return Ok(empty_history(None));
     }
 
     let content = fs::read_to_string(&path)?;
-    parse_jsonl_history(&content, offset, limit)
+    parse_jsonl_history(&content, offset, limit, before_seq)
 }
 
 /// Parse Claude's JSONL conversation history (shared by local and remote/SSH reads).
-pub fn parse_jsonl_history(content: &str, offset: usize, limit: usize) -> Result<HistoryResponse> {
+pub fn parse_jsonl_history(
+    content: &str,
+    offset: usize,
+    limit: usize,
+    before_seq: Option<u64>,
+) -> Result<HistoryResponse> {
 
     // Collect all messages with timestamps
     let mut messages: Vec<(u64, HistoryMessage)> = Vec::new();
@@ -123,34 +132,66 @@ pub fn parse_jsonl_history(content: &str, offset: usize, limit: usize) -> Result
     // Sort by timestamp ascending (chronological order)
     messages.sort_by_key(|(ts, _)| *ts);
 
+    Ok(paginate_chronological(messages, offset, limit, before_seq, None))
+}
+
+/// Slice a chronological (oldest-first) record list into one display page and
+/// stamp every record with its stable `seq`.
+///
+/// - `before_seq = Some(b)`: the `limit` records right before cursor `b`
+///   (a cursor past the end clamps to it) — `has_more` when older records exist.
+/// - otherwise: `offset` counts from the newest end, as the first page always has.
+///
+/// The page itself is always chronological.
+fn paginate_chronological(
+    mut messages: Vec<(u64, HistoryMessage)>,
+    offset: usize,
+    limit: usize,
+    before_seq: Option<u64>,
+    model: Option<String>,
+) -> HistoryResponse {
     let total = messages.len();
+    for (i, (_, msg)) in messages.iter_mut().enumerate() {
+        msg.seq = i as u64;
+    }
 
-    // Apply pagination from the newest end (offset=0 means skip newest messages)
-    // Reverse to get newest-first for pagination calculation
-    messages.reverse();
+    let (lo, hi, has_more) = page_bounds(total, offset, limit, before_seq);
 
-    let start = offset;
-    let end = (start + limit).min(total);
-    let has_more = end < total;
+    let page: Vec<HistoryMessage> = messages[lo..hi]
+        .iter()
+        .map(|(_, msg)| msg.clone())
+        .collect();
 
-    let page: Vec<HistoryMessage> = if start < total {
-        messages[start..end]
-            .iter()
-            .map(|(_, msg)| msg.clone())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    // Reverse back to chronological order (oldest first) for display
-    let mut page = page;
-    page.reverse();
-
-    Ok(HistoryResponse {
+    HistoryResponse {
         messages: page,
         has_more,
-        model: None,
-    })
+        model,
+    }
+}
+
+/// Page bounds `[lo, hi)` over `total` chronological records. See
+/// `paginate_chronological` for the two cursor modes.
+fn page_bounds(total: usize, offset: usize, limit: usize, before_seq: Option<u64>) -> (usize, usize, bool) {
+    match before_seq {
+        Some(b) => {
+            let hi = (b as usize).min(total);
+            let lo = hi.saturating_sub(limit);
+            (lo, hi, lo > 0)
+        }
+        None => {
+            let hi = total.saturating_sub(offset.min(total));
+            let lo = hi.saturating_sub(limit);
+            (lo, hi, lo > 0)
+        }
+    }
+}
+
+fn empty_history(model: Option<String>) -> HistoryResponse {
+    HistoryResponse {
+        messages: Vec::new(),
+        has_more: false,
+        model,
+    }
 }
 
 /// Read and parse a smartcode session JSONL (absolute path reported via stderr).
@@ -158,17 +199,14 @@ pub fn read_smartcode_session_history(
     session_path: &str,
     offset: usize,
     limit: usize,
+    before_seq: Option<u64>,
 ) -> Result<HistoryResponse> {
     let path = PathBuf::from(session_path);
     if !path.exists() {
-        return Ok(HistoryResponse {
-            messages: Vec::new(),
-            has_more: false,
-            model: None,
-        });
+        return Ok(empty_history(None));
     }
     let content = fs::read_to_string(&path)?;
-    parse_smartcode_history(&content, offset, limit)
+    parse_smartcode_history(&content, offset, limit, before_seq)
 }
 
 /// Parse smartcode's session JSONL (shared by local and remote/SFTP reads).
@@ -179,7 +217,12 @@ pub fn read_smartcode_session_history(
 ///
 /// smartcode lines carry no timestamps; the line index stands in for one so
 /// pagination and any downstream sorting stay stable.
-pub fn parse_smartcode_history(content: &str, offset: usize, limit: usize) -> Result<HistoryResponse> {
+pub fn parse_smartcode_history(
+    content: &str,
+    offset: usize,
+    limit: usize,
+    before_seq: Option<u64>,
+) -> Result<HistoryResponse> {
     let mut messages: Vec<(u64, HistoryMessage)> = Vec::new();
     let mut current_model: Option<String> = None;
 
@@ -229,24 +272,8 @@ pub fn parse_smartcode_history(content: &str, offset: usize, limit: usize) -> Re
         }
     }
 
-    let total = messages.len();
-    messages.reverse();
-    let start = offset;
-    let end = (start + limit).min(total);
-    let has_more = end < total;
-
-    let mut page: Vec<HistoryMessage> = if start < total {
-        messages[start..end].iter().map(|(_, m)| m.clone()).collect()
-    } else {
-        Vec::new()
-    };
-    page.reverse();
-
-    Ok(HistoryResponse {
-        messages: page,
-        has_more,
-        model: current_model,
-    })
+    // Line order is already chronological.
+    Ok(paginate_chronological(messages, offset, limit, before_seq, current_model))
 }
 
 /// smartcode user 消息：text block → 用户文本；tool_result → 回传标记。
@@ -295,6 +322,7 @@ fn parse_smartcode_user_content(blocks: &[serde_json::Value], timestamp: u64, uu
             user_type: None,
             uuid: Some(uuid.to_string()),
             parent_uuid: None,
+            seq: 0,
         })
     } else {
         Some(HistoryMessage {
@@ -305,6 +333,7 @@ fn parse_smartcode_user_content(blocks: &[serde_json::Value], timestamp: u64, uu
             user_type: None,
             uuid: Some(uuid.to_string()),
             parent_uuid: None,
+            seq: 0,
         })
     }
 }
@@ -356,6 +385,7 @@ fn parse_smartcode_assistant_content(blocks: &[serde_json::Value], timestamp: u6
             user_type: None,
             uuid: Some(uuid.to_string()),
             parent_uuid: None,
+            seq: 0,
         })
     }
 }
@@ -413,6 +443,7 @@ fn parse_user_content(value: &serde_json::Value, timestamp: u64) -> Option<Histo
             user_type: None,
             uuid: None,
             parent_uuid: None,
+            seq: 0,
         });
     }
 
@@ -487,6 +518,7 @@ fn parse_user_content(value: &serde_json::Value, timestamp: u64) -> Option<Histo
                 user_type: None,
                 uuid: None,
                 parent_uuid: None,
+                seq: 0,
             })
         } else {
             Some(HistoryMessage {
@@ -497,6 +529,7 @@ fn parse_user_content(value: &serde_json::Value, timestamp: u64) -> Option<Histo
                 user_type: None,
                 uuid: None,
                 parent_uuid: None,
+                seq: 0,
             })
         }
     }
@@ -551,6 +584,7 @@ fn parse_assistant_content(value: &serde_json::Value, timestamp: u64) -> Option<
             user_type: None,
             uuid: None,
             parent_uuid: None,
+            seq: 0,
         })
     }
 }
@@ -561,17 +595,14 @@ pub fn read_codex_session_history(
     session_path: &str,
     offset: usize,
     limit: usize,
+    before_seq: Option<u64>,
 ) -> Result<HistoryResponse> {
     let path = PathBuf::from(session_path);
     if !path.exists() {
-        return Ok(HistoryResponse {
-            messages: Vec::new(),
-            has_more: false,
-            model: None,
-        });
+        return Ok(empty_history(None));
     }
     let content = fs::read_to_string(&path)?;
-    parse_codex_history(&content, offset, limit)
+    parse_codex_history(&content, offset, limit, before_seq)
 }
 
 /// Parse codex's rollout JSONL (shared by local and remote/SFTP reads).
@@ -585,7 +616,12 @@ pub fn read_codex_session_history(
 ///
 /// Synthetic user turns (environment context, AGENTS.md injection) start with
 /// `<` or `# AGENTS.md` and are skipped, same as the live adapter's view.
-pub fn parse_codex_history(content: &str, offset: usize, limit: usize) -> Result<HistoryResponse> {
+pub fn parse_codex_history(
+    content: &str,
+    offset: usize,
+    limit: usize,
+    before_seq: Option<u64>,
+) -> Result<HistoryResponse> {
     let mut messages: Vec<(u64, HistoryMessage)> = Vec::new();
     let mut current_model: Option<String> = None;
 
@@ -621,24 +657,8 @@ pub fn parse_codex_history(content: &str, offset: usize, limit: usize) -> Result
         }
     }
 
-    let total = messages.len();
-    messages.reverse();
-    let start = offset;
-    let end = (start + limit).min(total);
-    let has_more = end < total;
-
-    let mut page: Vec<HistoryMessage> = if start < total {
-        messages[start..end].iter().map(|(_, m)| m.clone()).collect()
-    } else {
-        Vec::new()
-    };
-    page.reverse();
-
-    Ok(HistoryResponse {
-        messages: page,
-        has_more,
-        model: current_model,
-    })
+    // Line order is already chronological.
+    Ok(paginate_chronological(messages, offset, limit, before_seq, current_model))
 }
 
 /// One response_item payload → history message (None = skip).
@@ -678,6 +698,7 @@ fn parse_codex_response_item(
                         user_type: None,
                         uuid: Some(uuid.to_string()),
                         parent_uuid: None,
+                        seq: 0,
                     })
                 }
                 "assistant" => Some(HistoryMessage {
@@ -688,6 +709,7 @@ fn parse_codex_response_item(
                     user_type: None,
                     uuid: Some(uuid.to_string()),
                     parent_uuid: None,
+                    seq: 0,
                 }),
                 _ => None, // developer 及未知角色
             }
@@ -705,6 +727,7 @@ fn parse_codex_response_item(
                 user_type: None,
                 uuid: Some(uuid.to_string()),
                 parent_uuid: None,
+                seq: 0,
             })
         }
         "function_call" | "custom_tool_call" => {
@@ -725,6 +748,7 @@ fn parse_codex_response_item(
                 user_type: None,
                 uuid: Some(uuid.to_string()),
                 parent_uuid: None,
+                seq: 0,
             })
         }
         "function_call_output" | "custom_tool_call_output" => {
@@ -745,6 +769,7 @@ fn parse_codex_response_item(
                 user_type: None,
                 uuid: Some(uuid.to_string()),
                 parent_uuid: None,
+                seq: 0,
             })
         }
         _ => None, // web_search_call 等未知变体
@@ -865,7 +890,7 @@ mod tests {
         ]
         .join("\n");
 
-        let resp = parse_smartcode_history(&content, 0, 50).expect("parsed");
+        let resp = parse_smartcode_history(&content, 0, 50, None).expect("parsed");
         assert_eq!(resp.messages.len(), 3, "meta 行与非 JSON 行应被跳过");
         assert_eq!(resp.has_more, false);
         assert_eq!(resp.model.as_deref(), Some("m"), "meta 行的 model 应被提取");
@@ -898,14 +923,14 @@ mod tests {
         }
         let content = lines.join("\n");
 
-        let resp = parse_smartcode_history(&content, 0, 3).expect("parsed");
+        let resp = parse_smartcode_history(&content, 0, 3, None).expect("parsed");
         assert_eq!(resp.messages.len(), 3);
         assert_eq!(resp.has_more, true);
         // 最新 3 条（msg7/8/9），且按时间正序展示
         assert_eq!(resp.messages[0].content, "msg7");
         assert_eq!(resp.messages[2].content, "msg9");
 
-        let resp = parse_smartcode_history(&content, 9, 3).expect("parsed");
+        let resp = parse_smartcode_history(&content, 9, 3, None).expect("parsed");
         assert_eq!(resp.messages.len(), 1);
         assert_eq!(resp.has_more, false);
         assert_eq!(resp.messages[0].content, "msg0");
@@ -927,12 +952,118 @@ mod tests {
 
     #[test]
     fn smartcode_empty_and_malformed_input_yield_empty_history() {
-        let resp = parse_smartcode_history("", 0, 10).expect("parsed");
+        let resp = parse_smartcode_history("", 0, 10, None).expect("parsed");
         assert!(resp.messages.is_empty());
         assert!(!resp.has_more);
 
-        let resp = parse_smartcode_history("garbage\n\n{}", 0, 10).expect("parsed");
+        let resp = parse_smartcode_history("garbage\n\n{}", 0, 10, None).expect("parsed");
         assert!(resp.messages.is_empty());
+    }
+
+    // ---- 稳定游标：seq / before_seq ----
+
+    use super::page_bounds;
+
+    fn ten_messages() -> String {
+        (0..10)
+            .map(|i| smartcode_line("user", serde_json::json!([{"type":"text","text":format!("msg{i}")}])))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn seqs(resp: &super::HistoryResponse) -> Vec<u64> {
+        resp.messages.iter().map(|m| m.seq).collect()
+    }
+
+    #[test]
+    fn seq_counts_from_oldest_and_pages_backwards_without_gap() {
+        let content = ten_messages();
+        // 首屏仍按最新端取
+        let newest = parse_smartcode_history(&content, 0, 3, None).expect("parsed");
+        assert_eq!(seqs(&newest), [7, 8, 9]);
+        assert_eq!(newest.messages[0].content, "msg7");
+
+        // 以首屏头部的 seq 为游标往前翻页：恰好衔接、不跳不重
+        let older = parse_smartcode_history(&content, 0, 3, Some(7)).expect("parsed");
+        assert_eq!(seqs(&older), [4, 5, 6]);
+        assert_eq!(older.messages[0].content, "msg4");
+        assert!(older.has_more);
+
+        let oldest = parse_smartcode_history(&content, 0, 3, Some(4)).expect("parsed");
+        assert_eq!(seqs(&oldest), [1, 2, 3]);
+        assert!(oldest.has_more);
+
+        let first = parse_smartcode_history(&content, 0, 3, Some(1)).expect("parsed");
+        assert_eq!(seqs(&first), [0]);
+        assert!(!first.has_more);
+    }
+
+    #[test]
+    fn seq_survives_appended_records_while_offset_drifts() {
+        let mut content = ten_messages();
+        let before = parse_smartcode_history(&content, 0, 1, Some(3)).expect("parsed");
+        assert_eq!(before.messages[0].content, "msg2");
+
+        content.push('\n');
+        content.push_str(&smartcode_line(
+            "user",
+            serde_json::json!([{"type":"text","text":"msg10"}]),
+        ));
+
+        let after = parse_smartcode_history(&content, 0, 1, Some(3)).expect("parsed");
+        assert_eq!(after.messages[0].seq, before.messages[0].seq);
+        assert_eq!(after.messages[0].content, "msg2");
+
+        // 同一条记录按 offset 从最新端数，新记录落盘后窗口整体偏移
+        let by_offset_before = parse_smartcode_history(&ten_messages(), 7, 1, None).expect("parsed");
+        let by_offset_after = parse_smartcode_history(&content, 7, 1, None).expect("parsed");
+        assert_eq!(by_offset_before.messages[0].content, "msg2");
+        assert_eq!(by_offset_after.messages[0].content, "msg3");
+    }
+
+    #[test]
+    fn page_bounds_clamps_cursor_past_end_and_keeps_offset_semantics() {
+        assert_eq!(page_bounds(10, 0, 3, Some(100)), (7, 10, true));
+        assert_eq!(page_bounds(10, 0, 3, Some(10)), (7, 10, true));
+        assert_eq!(page_bounds(10, 0, 3, Some(0)), (0, 0, false));
+        assert_eq!(page_bounds(0, 0, 3, Some(5)), (0, 0, false));
+        assert_eq!(page_bounds(10, 4, 3, None), (3, 6, true));
+        assert_eq!(page_bounds(10, 9, 3, None), (0, 1, false));
+        assert_eq!(page_bounds(10, 50, 3, None), (0, 0, false));
+    }
+
+    #[test]
+    fn jsonl_seq_follows_timestamp_order() {
+        let line = |text: &str, ts: &str| {
+            serde_json::json!({
+                "type": "user", "timestamp": ts, "uuid": format!("u-{text}"),
+                "message": {"role": "user", "content": text}
+            })
+            .to_string()
+        };
+        // 文件里旧记录写在后面：seq 仍按时间序赋值
+        let content = [
+            line("late", "2026-06-25T16:26:47.000Z"),
+            line("early", "2026-06-25T16:26:45.000Z"),
+            line("mid", "2026-06-25T16:26:46.000Z"),
+        ]
+        .join("\n");
+        let resp = super::parse_jsonl_history(&content, 0, 3, None).expect("parsed");
+        let order: Vec<(&str, u64)> = resp.messages.iter().map(|m| (m.content.as_str(), m.seq)).collect();
+        assert_eq!(order, [("early", 0), ("mid", 1), ("late", 2)]);
+        assert!(!resp.has_more);
+
+        // 游标停在 mid 之前：取到最早一条即到底
+        let page = super::parse_jsonl_history(&content, 0, 2, Some(2)).expect("parsed");
+        let order: Vec<(&str, u64)> = page.messages.iter().map(|m| (m.content.as_str(), m.seq)).collect();
+        assert_eq!(order, [("early", 0), ("mid", 1)]);
+        assert!(!page.has_more);
+
+        // 游标停在 late 之后：按 limit 往回取，仍有更早的记录
+        let page = super::parse_jsonl_history(&content, 0, 2, Some(3)).expect("parsed");
+        let order: Vec<(&str, u64)> = page.messages.iter().map(|m| (m.content.as_str(), m.seq)).collect();
+        assert_eq!(order, [("mid", 1), ("late", 2)]);
+        assert!(page.has_more);
     }
 }
 
@@ -974,7 +1105,7 @@ mod codex_tests {
 
     #[test]
     fn codex_history_parses_markers_and_skips_synthetic_turns() {
-        let resp = parse_codex_history(&fixture(), 0, 50).expect("parsed");
+        let resp = parse_codex_history(&fixture(), 0, 50, None).expect("parsed");
         assert_eq!(resp.model.as_deref(), Some("gpt-5.5"));
         let contents: Vec<&str> = resp.messages.iter().map(|m| m.content.as_str()).collect();
 
@@ -1007,7 +1138,7 @@ mod codex_tests {
     #[test]
     fn codex_history_paginates_newest_first() {
         // 展示顺序始终为时间正序（旧→新）；offset 从最新端开窗
-        let resp = parse_codex_history(&fixture(), 0, 3).expect("parsed");
+        let resp = parse_codex_history(&fixture(), 0, 3, None).expect("parsed");
         assert_eq!(resp.messages.len(), 3);
         assert!(resp.has_more);
         // 最新 3 条窗口（窗口内仍时间正序）：custom_tool_call / output / assistant 回答
@@ -1015,7 +1146,7 @@ mod codex_tests {
         assert_eq!(resp.messages[1].content, "[tool_result tool_use_id=\"call_2\"]Done![/tool_result]");
         assert_eq!(resp.messages[2].content, "目录里有 2 个文件");
 
-        let resp2 = parse_codex_history(&fixture(), 3, 10).expect("parsed");
+        let resp2 = parse_codex_history(&fixture(), 3, 10, None).expect("parsed");
         assert_eq!(resp2.messages.len(), 4);
         assert!(!resp2.has_more);
         assert_eq!(resp2.messages.last().unwrap().content, "[tool_result tool_use_id=\"call_1\"]file-a\nfile-b[/tool_result]");
@@ -1024,24 +1155,24 @@ mod codex_tests {
     #[test]
     fn codex_reasoning_accepts_plain_string_elements() {
         let content = r#"{"type":"response_item","payload":{"type":"reasoning","summary":["第一段","第二段"]}}"#;
-        let resp = parse_codex_history(content, 0, 10).expect("parsed");
+        let resp = parse_codex_history(content, 0, 10, None).expect("parsed");
         assert_eq!(resp.messages.len(), 1);
         assert_eq!(resp.messages[0].content, "[thinking]第一段\n第二段[/thinking]");
     }
 
     #[test]
     fn codex_history_empty_and_malformed_input_yield_empty() {
-        let resp = parse_codex_history("", 0, 10).expect("parsed");
+        let resp = parse_codex_history("", 0, 10, None).expect("parsed");
         assert!(resp.messages.is_empty());
         assert!(resp.model.is_none());
 
-        let resp = parse_codex_history("garbage\n\n{\"type\":\"unknown_kind\"}", 0, 10).expect("parsed");
+        let resp = parse_codex_history("garbage\n\n{\"type\":\"unknown_kind\"}", 0, 10, None).expect("parsed");
         assert!(resp.messages.is_empty());
     }
 
     #[test]
     fn codex_missing_rollout_file_yields_empty_response() {
-        let resp = read_codex_session_history("/nonexistent/rollout-x.jsonl", 0, 10).expect("ok");
+        let resp = read_codex_session_history("/nonexistent/rollout-x.jsonl", 0, 10, None).expect("ok");
         assert!(resp.messages.is_empty());
         assert!(!resp.has_more);
     }
