@@ -4,6 +4,7 @@ Milletcode® multi-agent scheduling platform — every step forward, written dow
 
 ## Unreleased
 
+- **Scroll further back in long conversations**: a new Conversation history section in Settings lets you raise how many messages and how much memory each session keeps, so a conversation with tens of thousands of messages can be read back to its very start (larger values mean long conversations use more memory); scrolling up now loads more at a time, which makes long conversations smoother to read.
 - **Compact view is made for reviewing a conversation**: each turn keeps only your question and the agent's final answer, leaving out the thinking and the steps in between, so a long conversation reads at a glance.
 - **Answer question cards without switching to the detailed view**: when the agent asks you something, pick your answer and submit right there in the compact and outline views; once answered, the card folds back and marks what you chose.
 - **Long sessions stay fast**: a conversation with thousands of messages opens as quickly as a fresh one — the page shows the most recent part and picks up earlier messages only as you scroll up; what the page holds onto is now bounded, so it no longer piles up the longer it stays open.

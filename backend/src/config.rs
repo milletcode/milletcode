@@ -754,6 +754,24 @@ pub struct MemoryConfig {
     pub max_inactive_sessions: u32,
 }
 
+impl MemoryConfig {
+    /// Largest values the Settings page writes for the two limits it shows.
+    pub const MAX_MESSAGES_PER_SESSION: u64 = 1_000_000;
+    pub const MAX_MIB_PER_SESSION: u64 = 65_536;
+
+    /// Both limits at least 1 and at most the maximums above; `Err` names the one that is not.
+    /// Takes the numbers as a request carries them, before they are known to fit the fields.
+    pub fn check_limits(max_messages_per_session: u64, max_mib_per_session: u64) -> anyhow::Result<()> {
+        if !(1..=Self::MAX_MESSAGES_PER_SESSION).contains(&max_messages_per_session) {
+            return Err(anyhow::anyhow!("max_messages_per_session must be 1..={}", Self::MAX_MESSAGES_PER_SESSION));
+        }
+        if !(1..=Self::MAX_MIB_PER_SESSION).contains(&max_mib_per_session) {
+            return Err(anyhow::anyhow!("max_mib_per_session must be 1..={}", Self::MAX_MIB_PER_SESSION));
+        }
+        Ok(())
+    }
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
@@ -1290,6 +1308,20 @@ impl ConfigManager {
         }
         self.save()
     }
+
+    /// Set how many messages and how many MiB a browser-side session buffer may
+    /// hold (`[memory]`). Written to disk before it takes effect, so a failed
+    /// write leaves both as they were.
+    pub fn set_memory_limits(&self, max_messages_per_session: u32, max_mib_per_session: u32) -> anyhow::Result<()> {
+        MemoryConfig::check_limits(u64::from(max_messages_per_session), u64::from(max_mib_per_session))?;
+        let mut cfg = self.config.lock();
+        let mut next = cfg.clone();
+        next.memory.max_messages_per_session = max_messages_per_session;
+        next.memory.max_mib_per_session = max_mib_per_session;
+        std::fs::write(&self.config_path, toml::to_string_pretty(&next)?)?;
+        *cfg = next;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1462,6 +1494,58 @@ release_channel = "alpha""#)
         // /api/settings 整体序列化 Config 下发，写回再读不能丢值
         let round: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(round.memory, cfg.memory);
+    }
+
+    #[test]
+    fn memory_limits_take_the_range_the_page_can_write() {
+        assert!(MemoryConfig::check_limits(1, 1).is_ok());
+        assert!(MemoryConfig::check_limits(1_000_000, 65_536).is_ok());
+        assert!(MemoryConfig::check_limits(0, 24).is_err());
+        assert!(MemoryConfig::check_limits(1_000_001, 24).is_err());
+        assert!(MemoryConfig::check_limits(2000, 0).is_err());
+        assert!(MemoryConfig::check_limits(2000, 65_537).is_err());
+        // 请求数里超出 u32 的那些，点名的是上限而不是「类型不对」
+        let too_big = MemoryConfig::check_limits(2u64.pow(40), 24).unwrap_err().to_string();
+        assert!(too_big.contains("max_messages_per_session must be 1..=1000000"), "{too_big}");
+    }
+
+    #[test]
+    fn set_memory_limits_persists_and_leaves_the_other_two() {
+        let dir = std::env::temp_dir().join(format!("millet-memory-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[memory]\nmax_messages_per_session = 300\nidle_minutes = 0\n").unwrap();
+        let manager = ConfigManager {
+            config_path: path.clone(),
+            config: parking_lot::Mutex::new(toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()),
+        };
+
+        manager.set_memory_limits(20_000, 240).unwrap();
+
+        let on_disk: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.memory.max_messages_per_session, 20_000);
+        assert_eq!(on_disk.memory.max_mib_per_session, 240);
+        // 设置页不写的两项保持原值
+        assert_eq!(on_disk.memory.idle_minutes, 0);
+        assert_eq!(on_disk.memory.max_inactive_sessions, 6);
+        assert_eq!(manager.config().memory, on_disk.memory);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn set_memory_limits_changes_nothing_when_the_write_fails() {
+        let dir = std::env::temp_dir().join(format!("millet-memory-{}", uuid::Uuid::new_v4()));
+        let manager = ConfigManager {
+            config_path: dir.join("missing").join("config.toml"),
+            config: parking_lot::Mutex::new(Config::default()),
+        };
+        let before = manager.config();
+
+        assert!(manager.set_memory_limits(20_000, 240).is_err());
+
+        // 写盘失败：内存里的值也不动，两边不会一个新一个旧
+        assert_eq!(manager.config().memory, before.memory);
+        assert!(!dir.exists());
     }
 
     #[test]

@@ -13,6 +13,7 @@
     releaseSession,
     fetchSessions,
     getCachedSession,
+    getSessionPageLimit,
     getSessionPaging,
     turnComplete,
     type HistoryMessage,
@@ -69,7 +70,9 @@
   let isLoadingMore = $state(false)
   let loadFailed = $state(false)
   let reachingTop = false
-  const HISTORY_PAGE_SIZE = 50
+  // The backend re-reads the whole transcript for every page, so few large
+  // pages scroll back faster than many small ones
+  const HISTORY_PAGE_SIZE = 1000
   /** The tail still has to settle on the bottom before the window follows it plainly. */
   let settlePending = true
   let settleRun = 0
@@ -383,8 +386,9 @@
           loadFailed = true
           return false
         }
+        // The page is cut to the room left under the buffer's cap
         const res = await apiFetch(
-          `/api/sessions/${sessionKey}/history?before_seq=${headSeq}&limit=${HISTORY_PAGE_SIZE}`,
+          `/api/sessions/${sessionKey}/history?before_seq=${headSeq}&limit=${getSessionPageLimit(sessionKey, HISTORY_PAGE_SIZE)}`,
         )
         if (!res.ok) {
           loadFailed = true

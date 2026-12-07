@@ -8,6 +8,7 @@ import {
   finalizeProjectLive,
   flushSessionBuffers,
   getSessionBufferStats,
+  getSessionPageLimit,
   getSessionPaging,
   markSessionActive,
   markSessionInactive,
@@ -243,5 +244,36 @@ describe('session lifecycle', () => {
     setSessionMessages(KEY, Array.from({ length: 8 }, (_, i) => msg(`m${i}`)))
     setBufferLimits({ ...limits, maxMessages: 4 })
     expect(published(KEY)).toHaveLength(3)
+  })
+
+  it('lets the viewed session load further as soon as the limits are raised', () => {
+    markSessionActive(KEY)
+    // Viewed cap is 40, loading stops at 36
+    setSessionMessages(KEY, Array.from({ length: 36 }, (_, i) => msg(`m${i}`)), true)
+    expect(getSessionPaging(KEY)).toMatchObject({ hasMore: true, capped: true })
+
+    let updates = 0
+    const unsub = sessionMessages.subscribe(() => {
+      updates++
+    })
+    setBufferLimits({ ...limits, maxMessages: 100 })
+    unsub()
+    // The page learns the cap from a published buffer
+    expect(updates).toBe(2)
+    expect(getSessionPaging(KEY)).toMatchObject({ hasMore: true, capped: false })
+
+    // Lowered again, the viewed buffer is left alone and stops loading
+    setBufferLimits({ ...limits, maxMessages: 10 })
+    expect(published(KEY)).toHaveLength(36)
+    expect(getSessionPaging(KEY).capped).toBe(true)
+  })
+
+  it('keeps the next page inside the room left under the cap', () => {
+    setSessionMessages(KEY, Array.from({ length: 8 }, (_, i) => msg(`m${i}`)), true)
+    // Inactive cap 10, loading stops at 9
+    expect(getSessionPageLimit(KEY, 1000)).toBe(1)
+    markSessionActive(KEY)
+    expect(getSessionPageLimit(KEY, 1000)).toBe(28)
+    expect(getSessionPageLimit('demo/demo/claude/none', 500)).toBe(500)
   })
 })

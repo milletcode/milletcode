@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::AppState;
+use crate::config::MemoryConfig;
 
 /// Hard-coded template for ~/.claude/settings.json
 /// Update this when the template structure changes.
@@ -143,6 +144,7 @@ pub fn create_config_router() -> Router<Arc<AppState>> {
         .route("/api/config/auto_update", post(set_auto_update))
         .route("/api/config/idle_reminder", get(get_idle_reminder))
         .route("/api/config/idle_reminder", post(set_idle_reminder))
+        .route("/api/config/memory", post(set_memory_limits))
         .route("/api/config/gpt_api", get(get_gpt_api))
         .route("/api/config/gpt_api/refresh", post(refresh_claude_settings))
         .route("/api/config/gpt_api/active_role", get(get_active_role))
@@ -362,6 +364,49 @@ async fn set_idle_reminder(
         Ok(()) => (
             StatusCode::OK,
             Json(serde_json::json!({ "status": "ok", "enabled": enabled, "idle_seconds": idle_seconds })),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() })))
+            .into_response(),
+    }
+}
+
+/// POST /api/config/memory — 会话缓冲上限：每个会话保留的消息条数与 MiB（正在查看的会话按 4 倍）
+async fn set_memory_limits(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let Some(max_messages) = body.get("max_messages_per_session").and_then(|v| v.as_u64()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "max_messages_per_session (u64) is required" })),
+        )
+            .into_response();
+    };
+    let Some(max_mib) = body.get("max_mib_per_session").and_then(|v| v.as_u64()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "max_mib_per_session (u64) is required" })),
+        )
+            .into_response();
+    };
+    if let Err(error) = MemoryConfig::check_limits(max_messages, max_mib) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response();
+    }
+    // check_limits 只放行远在 u32 以内的数
+    let (max_messages, max_mib) = (max_messages as u32, max_mib as u32);
+    match state.config_manager.set_memory_limits(max_messages, max_mib) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "max_messages_per_session": max_messages,
+                "max_mib_per_session": max_mib,
+            })),
         )
             .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() })))

@@ -8,16 +8,23 @@ const WARN_INTERVAL_MS = 60_000
 
 let lastWarnAt = 0
 
+/** Read the `[memory]` limits into the buffers; true when they were read. */
+export async function refreshBufferLimits(): Promise<boolean> {
+  try {
+    const res = await apiFetch('/api/settings')
+    if (!res.ok) return false
+    setBufferLimits(resolveMemoryLimits((await res.json()).memory))
+    return true
+  } catch {
+    // The defaults stay in force.
+    return false
+  }
+}
+
 /** Read the `[memory]` limits and start releasing idle session buffers. */
 export async function initMemoryBudget() {
   setInterval(() => sweepSessionBuffers(), SWEEP_INTERVAL_MS)
-  try {
-    const res = await apiFetch('/api/settings')
-    if (!res.ok) return
-    setBufferLimits(resolveMemoryLimits((await res.json()).memory))
-  } catch {
-    // The defaults stay in force.
-  }
+  await refreshBufferLimits()
 }
 
 /** Snapshot for the debug panel; warns when a buffer is past its budget. */

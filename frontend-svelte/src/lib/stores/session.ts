@@ -6,6 +6,7 @@ import {
   capPayload,
   createSessionBuffer,
   finalizeLive,
+  historyPageLimit,
   pagingState,
   prependHistory,
   reconcileTail,
@@ -137,7 +138,11 @@ let flushTimer: ReturnType<typeof setTimeout> | undefined
 export function setBufferLimits(next: MemoryLimits) {
   limits = next
   for (const [id, s] of live) {
-    if (s.buf.active) continue
+    if (s.buf.active) {
+      // The page reads the cap off a published buffer: publish, so it takes the new one
+      publish(id, s.buf)
+      continue
+    }
     const trimmed = trimBuffer(s.buf, limits)
     if (trimmed === s.buf) continue
     s.buf = trimmed
@@ -319,6 +324,12 @@ export function getCachedSession(id: string): SessionBuffer | undefined {
 export function getSessionPaging(id: string): PagingState {
   const s = live.get(id)
   return s ? pagingState(s.buf, limits) : { hasMore: false, capped: false }
+}
+
+/** Records to ask the history API for next: a page, kept inside the room left under the cap. */
+export function getSessionPageLimit(id: string, pageSize: number): number {
+  const s = live.get(id)
+  return s ? historyPageLimit(s.buf, limits, pageSize) : pageSize
 }
 
 export function getSessionBufferStats(): MemoryReportSession[] {

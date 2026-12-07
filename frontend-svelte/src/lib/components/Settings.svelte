@@ -2,6 +2,13 @@
   import { onMount } from 'svelte'
   import { _ } from 'svelte-i18n'
   import { refreshProjects } from '$lib/stores/project'
+  import { refreshBufferLimits } from '$lib/memoryBudget'
+  import {
+    MEMORY_LIMIT_MAX,
+    followedMib,
+    historyLimitsValid,
+    readHistoryLimits,
+  } from '$lib/pure/memoryBudget'
   import {
     browserNotifyEnabled,
     globalTabFlashEnabled,
@@ -131,6 +138,17 @@
   let skillsHistoryCount = $state(100)
   let skillsHistorySaving = $state(false)
   let skillsHistorySaved = $state(false)
+  // 会话历史：每个会话保留的消息数与内存上限（正在查看的会话按 4 倍）
+  let historyMaxMessages = $state(2000)
+  let historyMaxMib = $state(24)
+  /** The message count the size limit last stood in step with. */
+  let historyMessagesSeen = 2000
+  /** The server's values are in the inputs; until then Save would write the defaults over them. */
+  let historyLoaded = $state(false)
+  let historySaving = $state(false)
+  /** How the last save ended: applied right away, saved but open pages still on the old limits, or not saved. */
+  let historyNote = $state<'' | 'applied' | 'saved' | 'failed'>('')
+  const historyLimitsOk = $derived(historyLimitsValid({ maxMessages: historyMaxMessages, maxMib: historyMaxMib }))
   let autoUpdate = $state(true)
   let autoUpdateSaving = $state(false)
   // 闲置提醒：全局开关 + 阈值（秒，30..=900）
@@ -201,6 +219,11 @@
       if (typeof idleReminderRes.enabled === 'boolean') idleReminderEnabled = idleReminderRes.enabled
       if (typeof idleReminderRes.idle_seconds === 'number') idleSeconds = idleReminderRes.idle_seconds
       if (typeof skillsHistoryRes?.count === 'number') skillsHistoryCount = skillsHistoryRes.count
+      const history = readHistoryLimits(settingsRes?.memory)
+      historyMaxMessages = history.maxMessages
+      historyMaxMib = history.maxMib
+      historyMessagesSeen = history.maxMessages
+      historyLoaded = typeof settingsRes?.memory === 'object' && settingsRes.memory !== null
     } catch (err) {
       console.error('Failed to load settings:', err)
     }
@@ -547,6 +570,45 @@
     }
   }
 
+  // The size limit follows the message count for as long as it stands at the
+  // default ratio; edited on its own, it stays as set
+  function followHistoryMessages(event: Event) {
+    const messages = Number((event.currentTarget as HTMLInputElement).value)
+    if (!Number.isInteger(messages) || messages < 1) return
+    historyMaxMib = followedMib(historyMessagesSeen, historyMaxMib, messages)
+    historyMessagesSeen = messages
+  }
+
+  async function saveHistoryLimits() {
+    if (historySaving || !historyLimitsOk) return
+    historySaving = true
+    historyNote = ''
+    try {
+      const res = await fetch('/api/config/memory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          max_messages_per_session: historyMaxMessages,
+          max_mib_per_session: historyMaxMib,
+        }),
+      })
+      if (!res.ok) {
+        historyNote = 'failed'
+        return
+      }
+      const data = await res.json().catch(() => ({}))
+      if (typeof data.max_messages_per_session === 'number') historyMaxMessages = data.max_messages_per_session
+      if (typeof data.max_mib_per_session === 'number') historyMaxMib = data.max_mib_per_session
+      historyMessagesSeen = historyMaxMessages
+      // A session page that is already open takes the new limits without a reload
+      historyNote = (await refreshBufferLimits()) ? 'applied' : 'saved'
+    } catch {
+      historyNote = 'failed'
+    } finally {
+      historySaving = false
+    }
+  }
+
   // Custom commands functions
   async function fetchCommands() {
     try {
@@ -730,6 +792,59 @@
         </button>
         {#if skillsHistorySaved}
           <span class="text-xs text-green-400">{$_('settings.saved')}</span>
+        {/if}
+      </div>
+    </div>
+
+    <!-- Conversation history (会话历史) -->
+    <div class="bg-gray-900 rounded-xl border border-gray-800 p-6 mb-6">
+      <h3 class="text-lg font-semibold text-white mb-1">{$_('settings.historyTitle')}</h3>
+      <p class="text-xs text-gray-500 mb-4">{$_('settings.historyDesc')}</p>
+      <div class="flex flex-wrap items-center gap-x-8 gap-y-3">
+        <label class="flex items-center gap-2 text-sm text-gray-300">
+          <span>{$_('settings.historyMaxMessagesLabel')}</span>
+          <input
+            type="number"
+            min="1"
+            max={MEMORY_LIMIT_MAX.messages}
+            bind:value={historyMaxMessages}
+            onchange={followHistoryMessages}
+            oninput={() => (historyNote = '')}
+            disabled={historySaving}
+            class="w-28 bg-gray-800 border border-gray-700 rounded-lg px-2 py-1 text-sm text-white focus:outline-none focus:border-blue-500 disabled:opacity-50"
+          />
+        </label>
+        <label class="flex items-center gap-2 text-sm text-gray-300">
+          <span>{$_('settings.historyMaxMibLabel')}</span>
+          <input
+            type="number"
+            min="1"
+            max={MEMORY_LIMIT_MAX.mib}
+            bind:value={historyMaxMib}
+            oninput={() => (historyNote = '')}
+            disabled={historySaving}
+            class="w-28 bg-gray-800 border border-gray-700 rounded-lg px-2 py-1 text-sm text-white focus:outline-none focus:border-blue-500 disabled:opacity-50"
+          />
+        </label>
+      </div>
+      <p class="text-xs text-gray-500 mt-3">{$_('settings.historyLimitHint')}</p>
+      {#if !historyLimitsOk}
+        <p class="text-xs text-amber-400 mt-1">{$_('settings.historyLimitRange')}</p>
+      {/if}
+      <div class="flex items-center gap-3 mt-3">
+        <button
+          onclick={saveHistoryLimits}
+          disabled={historySaving || !historyLimitsOk || !historyLoaded}
+          class="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-600 rounded text-sm font-medium text-white transition-colors"
+        >
+          {historySaving ? $_('settings.fetching') : $_('settings.save')}
+        </button>
+        {#if historyNote === 'applied'}
+          <span class="text-xs text-green-400">{$_('settings.historySaved')}</span>
+        {:else if historyNote === 'saved'}
+          <span class="text-xs text-green-400">{$_('settings.saved')}</span>
+        {:else if historyNote === 'failed'}
+          <span class="text-xs text-red-400">{$_('settings.historySaveFailed')}</span>
         {/if}
       </div>
     </div>

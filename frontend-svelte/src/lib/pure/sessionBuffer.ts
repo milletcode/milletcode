@@ -348,3 +348,20 @@ export function pagingState(buf: SessionBuffer, limits: MemoryLimits): PagingSta
       buf.bytes >= maxBytes * (1 - LOAD_MARGIN_RATIO),
   }
 }
+
+/**
+ * Records to ask the history API for: `pageSize`, less whatever would carry the
+ * buffer past the cap loading stops at (see `pagingState`). A record counts as
+ * one message and weighs what the held messages weigh on average, so a page
+ * may still end past the cap, by less than its own length.
+ */
+export function historyPageLimit(buf: SessionBuffer, limits: MemoryLimits, pageSize: number): number {
+  const { maxMessages, maxBytes } = capFor(limits, buf.active)
+  const stop = 1 - LOAD_MARGIN_RATIO
+  let room = maxMessages * stop - buf.messages.length
+  if (buf.messages.length > 0) {
+    const perMessage = buf.bytes / buf.messages.length
+    room = Math.min(room, (maxBytes * stop - buf.bytes) / perMessage)
+  }
+  return Math.max(1, Math.min(pageSize, Math.floor(room)))
+}

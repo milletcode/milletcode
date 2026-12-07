@@ -8,6 +8,7 @@ import {
   createSessionBuffer,
   estimateMessageBytes,
   finalizeLive,
+  historyPageLimit,
   pagingState,
   prependHistory,
   reconcileTail,
@@ -529,5 +530,34 @@ describe('pagingState', () => {
   it('has no cursor when the head is a live-only message', () => {
     const buf = appendLive(createSessionBuffer(), [msg('live')], limits)
     expect(pagingState(buf, limits).headSeq).toBeUndefined()
+  })
+})
+
+describe('historyPageLimit', () => {
+  it('asks for the whole page while the buffer is far from its cap', () => {
+    const roomy = { ...limits, maxMessages: 100_000, maxBytes: 1_000_000_000 }
+    expect(historyPageLimit(setHistory(range(0, 20), true, roomy), roomy, 1000)).toBe(1000)
+  })
+
+  it('asks for no more records than the message cap has room for', () => {
+    // 100 messages cap, loading stops at 90: 85 held leave room for 5
+    expect(historyPageLimit(setHistory(range(0, 85), true, limits), limits, 50)).toBe(5)
+  })
+
+  it('goes by the size cap too, at the average weight of the held messages', () => {
+    const bySize = { ...limits, maxMessages: 1_000_000 }
+    // 100,000 bytes cap, loading stops at 90,000; each message weighs 64 + 15 chars × 2 = 94
+    const buf = setHistory(uniform(600), true, bySize)
+    expect(historyPageLimit(buf, bySize, 1000)).toBe(Math.floor((90_000 - 600 * 94) / 94))
+    expect(historyPageLimit(buf, bySize, 100)).toBe(100)
+  })
+
+  it('gives the viewed session the larger cap', () => {
+    // 100 messages cap × 4, loading stops at 360: 200 held leave room for 160
+    expect(historyPageLimit(setHistory(range(0, 200), true, limits, true), limits, 1000)).toBe(160)
+  })
+
+  it('never asks for less than one record', () => {
+    expect(historyPageLimit(setHistory(range(0, 100), true, limits), limits, 50)).toBe(1)
   })
 })
