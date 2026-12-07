@@ -21,7 +21,7 @@
 </script>
 
 {#if isAskUserQuestion}
-  <AskUserQuestionCard message={displayMsg.msg} {sessionId} {viewMode} />
+  <AskUserQuestionCard message={displayMsg.msg} answers={displayMsg.answers} {sessionId} {viewMode} />
 {:else if isToolMessage}
   <ToolMessage message={displayMsg.msg} {viewMode} />
 {:else if displayMsg.msg.role === 'user'}

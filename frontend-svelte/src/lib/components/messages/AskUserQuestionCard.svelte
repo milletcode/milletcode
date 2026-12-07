@@ -11,9 +11,11 @@
     message: HistoryMessage
     sessionId: string
     viewMode?: ViewMode
+    /** Once the card is answered: question → the option the user chose, or the correction they typed. */
+    answers?: Record<string, string>
   }
 
-  let { message, sessionId, viewMode = 'detailed' }: Props = $props()
+  let { message, sessionId, viewMode = 'detailed', answers }: Props = $props()
 
   // Parse the question data from message content
   const questionData = $derived.by(() => {
@@ -35,10 +37,12 @@
     return questions.get(sessionId)
   })
 
-  const isPending = $derived(pendingQuestion?.tool_use_id === message.toolUseId)
+  const isPending = $derived(!!pendingQuestion && pendingQuestion.tool_use_id === message.toolUseId)
 
   let selectedAnswers = $state<Record<number, string>>({})
   let correctionText = $state<Record<number, string>>({})
+  // What this card sent, until the transcript's record of it reaches the page
+  let sent = $state<Record<string, string>>()
 
   // Sentinel marking "none of the options is right" — the real answer is the
   // free-text correction, forwarded to claude as that question's answer value.
@@ -72,11 +76,11 @@
     // Full mapping: question text -> chosen label, or the typed correction
     // text when "有错误,我来修正" was selected (backend forwards as `answers`)
     const questions = questionData.questions
-    const answers: Record<string, string> = {}
+    const reply: Record<string, string> = {}
     for (const [qIdxStr, answer] of Object.entries(selectedAnswers)) {
       const q = questions[parseInt(qIdxStr)]
       if (!q) continue
-      answers[q.question] = answer === CORRECTION
+      reply[q.question] = answer === CORRECTION
         ? (correctionText[parseInt(qIdxStr)] || '').trim()
         : answer
     }
@@ -89,7 +93,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             request_id: pendingQuestion.request_id,
-            answers,
+            answers: reply,
           }),
         })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -103,15 +107,27 @@
         return
       }
       removeUserQuestion(sessionId)
+      sent = reply
       return
     }
     sendWSMessage({
       type: 'answer_question',
       session_id: sessionId,
       request_id: pendingQuestion.request_id,
-      answers,
+      answers: reply,
     })
     removeUserQuestion(sessionId)
+    sent = reply
+  }
+
+  // What the user chose on a question: the transcript's record once the page has it, else what this card sent
+  function chosen(question: string): string | undefined {
+    return answers?.[question] ?? sent?.[question]
+  }
+
+  // An answer that is none of the options is text the user typed instead
+  function isTyped(options: Array<{ label: string }>, answer: string): boolean {
+    return !options.some((option) => option.label === answer)
   }
 
   function formatTimestamp(ts: number | undefined): string {
@@ -125,8 +141,8 @@
   }
 </script>
 
-{#if viewMode === 'outline' || viewMode === 'compact'}
-  <!-- 缩略模式：展开显示所有问题和选项 -->
+{#if (viewMode === 'outline' || viewMode === 'compact') && !isPending}
+  <!-- 缩略 / 大纲，已回答：问题与选项，标出用户选的那一项 -->
   <div class="flex gap-3 p-4 bg-amber-900/20 rounded-lg border border-amber-700/30">
     <div class="w-6 h-6 rounded-full bg-amber-600/50 flex items-center justify-center flex-shrink-0">
       <svg class="w-3 h-3 text-amber-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -137,15 +153,12 @@
       <div class="flex items-center gap-2 mb-3">
         <span class="text-xs font-semibold text-amber-400">AskUserQuestion</span>
         <span class="text-gray-500 text-xs">{formatTimestamp(message.timestamp)}</span>
-        {#if isPending}
-          <span class="text-xs px-1.5 py-0.5 bg-amber-900/50 text-amber-400 rounded animate-pulse">{$_('messages.waitingQuestion')}</span>
-        {:else}
-          <span class="text-xs px-1.5 py-0.5 bg-gray-700/50 text-gray-400 rounded">{$_('messages.answered')}</span>
-        {/if}
+        <span class="text-xs px-1.5 py-0.5 bg-gray-700/50 text-gray-400 rounded">{$_('messages.answered')}</span>
       </div>
 
       <div class="space-y-3">
         {#each questionData.questions as q, qIdx}
+          {@const answer = chosen(q.question)}
           <div class="space-y-1.5">
             <!-- 问题内容 -->
             <div class="text-sm text-gray-200 font-medium">
@@ -159,16 +172,24 @@
             <!-- 选项列表 -->
             <div class="space-y-1 ml-2">
               {#each q.options as option}
+                {@const selected = answer === option.label}
                 <div class="text-xs flex items-start gap-2">
-                  <span class="text-amber-500 flex-shrink-0">•</span>
+                  <span class="flex-shrink-0 {selected ? 'text-amber-300' : 'text-amber-500'}">{selected ? '✓' : '•'}</span>
                   <div class="flex-1">
-                    <span class="text-gray-300 font-medium">{option.label}</span>
+                    <span class="{selected ? 'text-amber-200 font-semibold' : 'text-gray-300 font-medium'}">{option.label}</span>
                     {#if option.description}
                       <span class="text-gray-500 ml-1">— {option.description}</span>
                     {/if}
                   </div>
                 </div>
               {/each}
+              <!-- 选项都不对时，用户自己写的答案 -->
+              {#if answer !== undefined && isTyped(q.options, answer)}
+                <div class="text-xs flex items-start gap-2">
+                  <span class="text-amber-300 flex-shrink-0">✓</span>
+                  <div class="flex-1 min-w-0 text-amber-200 whitespace-pre-wrap break-words">{answer}</div>
+                </div>
+              {/if}
             </div>
           </div>
           {#if qIdx < questionData.questions.length - 1}
@@ -179,7 +200,7 @@
     </div>
   </div>
 {:else}
-  <!-- 详细模式：完整显示问题和选项 -->
+  <!-- 详细模式，或任何视图下等待回答：完整显示问题和选项，可直接作答 -->
   <div class="flex gap-3 p-4 bg-amber-900/20 rounded-lg border border-amber-700/30">
     <div class="w-8 h-8 rounded-full bg-amber-600/50 flex items-center justify-center flex-shrink-0">
       <svg class="w-4 h-4 text-amber-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">

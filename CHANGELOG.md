@@ -4,6 +4,8 @@ Milletcode® multi-agent scheduling platform — every step forward, written dow
 
 ## Unreleased
 
+- **Compact view is made for reviewing a conversation**: each turn keeps only your question and the agent's final answer, leaving out the thinking and the steps in between, so a long conversation reads at a glance.
+- **Answer question cards without switching to the detailed view**: when the agent asks you something, pick your answer and submit right there in the compact and outline views; once answered, the card folds back and marks what you chose.
 - **Long sessions stay fast**: a conversation with thousands of messages opens as quickly as a fresh one — the page shows the most recent part and picks up earlier messages only as you scroll up; what the page holds onto is now bounded, so it no longer piles up the longer it stays open.
 - **Scrolling back through older messages is smoother**: reaching the top loads earlier messages on its own and keeps your reading place steady; a new "Back to bottom" button in the corner of the chat area takes you straight to the newest message.
 - **Reading older messages while the agent works is steadier**: scroll up during a reply and messages no longer jump, duplicate, or go missing. Leaving a session while the agent is replying and coming back to it keeps everything the page had already received, and a message sent from the page is never listed twice. After a brief network drop and reconnect, no "replying" marker is left behind either.

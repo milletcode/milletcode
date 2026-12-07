@@ -206,22 +206,42 @@
   }
 
   function rebuildMessages() {
+    const first = displayMessages[0]
+    const listHeadKey = first ? messageKey(first.msg) : undefined
     const head = displayMessages[windowFrom]
     const headKey = head ? messageKey(head.msg) : undefined
     const reveal = revealPending
     const viewChanged = lastViewMode !== viewMode
     revealPending = false
     lastViewMode = viewMode
-    displayMessages = filterAndBuildMessages(rawMessages, viewMode)
-    const w = reframeWindow(
-      displayMessages.map((d) => messageKey(d.msg)),
-      { from: windowFrom, to: windowTo },
-      headKey,
-      { following, viewChanged, reveal },
-    )
+    const next = filterAndBuildMessages(rawMessages, viewMode)
+    const keys = next.map((d) => messageKey(d.msg))
+    const w = reframeWindow(keys, { from: windowFrom, to: windowTo }, headKey, { following, viewChanged, reveal })
+    // Records cut from the buffer's head take the top of the window with them:
+    // keep the first message that remains at its height on screen.
+    const pinKey = !following && !viewChanged && !reveal && keys[0] !== listHeadKey ? keys[w.from] : undefined
+    const pinAt = pinKey === undefined ? null : messageTop(pinKey)
+    displayMessages = next
     if (viewChanged) following = true
     windowFrom = w.from
     windowTo = w.to
+    if (pinKey !== undefined && pinAt !== null) {
+      tick().then(() => {
+        // Measured on screen, after layout: a browser that anchors scrolling
+        // itself (Chrome, Firefox) has already moved the scroll bar, and only
+        // what is left of the shift is added here.
+        const now = messageTop(pinKey)
+        if (now !== null && now !== pinAt && messagesContainer) messagesContainer.scrollTop += now - pinAt
+      })
+    }
+  }
+
+  /** Top of the rendered message `key` relative to the top of the scroll area. */
+  function messageTop(key: string): number | null {
+    const container = messagesContainer
+    if (!container) return null
+    const el = container.querySelector<HTMLElement>(`.message-item[data-id="${CSS.escape(key)}"]`)
+    return el ? el.getBoundingClientRect().top - container.getBoundingClientRect().top : null
   }
 
   /** Rebuild now rather than on the next animation frame (scroll compensation needs the DOM). */
@@ -762,7 +782,7 @@
           ? 'text-blue-400 border-blue-700/50 bg-blue-900/20 hover:bg-blue-900/40'
           : 'text-gray-400 border-gray-700/50 bg-gray-900/20 hover:bg-gray-900/40'
       }"
-      title={viewMode === 'compact' ? '缩略模式（隐藏 thinking）' : viewMode === 'outline' ? '大纲模式' : '详细模式'}
+      title={viewMode === 'compact' ? '缩略模式（每轮只看提问和最后一条回答）' : viewMode === 'outline' ? '大纲模式' : '详细模式'}
     >
       {viewMode === 'compact' ? '缩略' : viewMode === 'outline' ? '大纲' : '详细'}
     </button>
