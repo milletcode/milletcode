@@ -2,7 +2,7 @@
 
 Milletcode® multi-agent scheduling platform — every step forward, written down here. The Chinese edition lives in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
-## Unreleased
+## v0.12.2
 
 - **Scroll further back in long conversations**: a new Conversation history section in Settings lets you raise how many messages and how much memory each session keeps, so a conversation with tens of thousands of messages can be read back to its very start (larger values mean long conversations use more memory); scrolling up now loads more at a time, which makes long conversations smoother to read.
 - **Compact view is made for reviewing a conversation**: each turn keeps only your question and the agent's final answer, leaving out the thinking and the steps in between, so a long conversation reads at a glance.
