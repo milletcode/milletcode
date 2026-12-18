@@ -62,6 +62,33 @@ impl SessionRecord {
     }
 }
 
+/// One row of a session list response: the stored record with its fields
+/// flattened (the JSON only gains `last_activity`) plus the recency the list
+/// is ordered by. Built per request from process memory — never persisted.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionListItem {
+    #[serde(flatten)]
+    pub record: SessionRecord,
+    /// Unix ms. The in-memory activity tracker once this process has seen the
+    /// session, else the record's persisted `update_time` (what a restart leaves).
+    pub last_activity: u64,
+}
+
+pub fn session_recency(last_activity: Option<u64>, record: &SessionRecord) -> u64 {
+    last_activity.unwrap_or(0).max(record.update_time)
+}
+
+/// Most recent first; ties go to the newer `create_time`, then to `id`, so the
+/// order never flickers between requests.
+pub fn sort_by_recency(items: &mut [SessionListItem]) {
+    items.sort_by(|a, b| {
+        b.last_activity
+            .cmp(&a.last_activity)
+            .then_with(|| b.record.create_time.cmp(&a.record.create_time))
+            .then_with(|| a.record.session_id.cmp(&b.record.session_id))
+    });
+}
+
 #[derive(Clone)]
 pub struct SessionStore {
     db: Arc<Database>,
@@ -219,5 +246,63 @@ mod tests {
         assert!(had_field);
         let legacy: SessionRecord = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.last_error, None);
+    }
+
+    fn item(session_id: &str, last_activity: u64, update_time: u64, create_time: u64) -> SessionListItem {
+        let mut record = base_record();
+        record.session_id = session_id.to_string();
+        record.update_time = update_time;
+        record.create_time = create_time;
+        SessionListItem { record, last_activity }
+    }
+
+    fn ids(items: &[SessionListItem]) -> Vec<&str> {
+        items.iter().map(|i| i.record.session_id.as_str()).collect()
+    }
+
+    /// 排序键取内存态活动时间与落盘 update_time 里较新的那个：后端重启后内存清空，
+    /// 退回 update_time；内存里有更新的值则以它为准。
+    #[test]
+    fn session_recency_takes_the_newer_of_memory_and_record() {
+        let mut record = base_record();
+        record.update_time = 500;
+        assert_eq!(session_recency(Some(900), &record), 900);
+        assert_eq!(session_recency(Some(300), &record), 500);
+        assert_eq!(session_recency(None, &record), 500);
+    }
+
+    #[test]
+    fn sort_by_recency_puts_the_most_recent_first() {
+        let mut items = vec![
+            item("kw/proj/claude/old", 100, 100, 10),
+            item("kw/proj/claude/new", 300, 300, 30),
+            item("kw/proj/claude/mid", 200, 200, 20),
+        ];
+        sort_by_recency(&mut items);
+        assert_eq!(ids(&items), ["kw/proj/claude/new", "kw/proj/claude/mid", "kw/proj/claude/old"]);
+    }
+
+    /// 同一毫秒的活动时间很常见（批量恢复、同批创建）——顺序必须稳定可预期：
+    /// 创建时间新的在前，再按 id。
+    #[test]
+    fn sort_by_recency_breaks_ties_deterministically() {
+        let mut items = vec![
+            item("kw/proj/claude/b", 100, 100, 10),
+            item("kw/proj/claude/a", 100, 100, 10),
+            item("kw/proj/claude/c", 100, 100, 20),
+        ];
+        sort_by_recency(&mut items);
+        assert_eq!(ids(&items), ["kw/proj/claude/c", "kw/proj/claude/a", "kw/proj/claude/b"]);
+    }
+
+    /// 列表接口的字段平铺：原有字段名不变，只多一个 last_activity。
+    #[test]
+    fn session_list_item_serializes_flat_with_last_activity() {
+        let value = serde_json::to_value(item("kw/proj/claude/default", 900, 500, 10)).unwrap();
+        assert_eq!(value["id"], "kw/proj/claude/default");
+        assert_eq!(value["status"], "error");
+        assert_eq!(value["update_time"], 500);
+        assert_eq!(value["last_activity"], 900);
+        assert!(value.get("record").is_none());
     }
 }

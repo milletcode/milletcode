@@ -414,7 +414,13 @@ pub async fn get_session_history(
     let project_path = state.session_manager.resolve_project_path(&composite_key);
 
     match state.session_manager.read_session_history(&composite_key, project_path.as_ref(), offset, limit, before_seq).await {
-        Ok(history) => (StatusCode::OK, Json(history)).into_response(),
+        Ok(history) => {
+            // Only the session page reads history, so a served read means the
+            // user is in this session: count it as activity so the lists move
+            // it to the front. Unknown keys never get here (no project path).
+            state.session_manager.record_activity(&SessionId(composite_key));
+            (StatusCode::OK, Json(history)).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }

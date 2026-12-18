@@ -17,6 +17,7 @@
     getSessionPaging,
     turnComplete,
     type HistoryMessage,
+    type Session,
   } from '$lib/stores/session'
   import { projects, fetchProjects } from '$lib/stores/project'
   import {
@@ -38,6 +39,7 @@
   import { parseFlattenedHistory } from '$lib/pure/historyParser'
   import { expandUp, messageKey, reframeWindow, tailWindow } from '$lib/pure/messageWindow'
   import type { PagingState } from '$lib/pure/sessionBuffer'
+  import { recencyOf } from '$lib/pure/sessionOrder'
 
   interface Props {
     params: Record<string, string>
@@ -673,7 +675,7 @@
     id: string // keyword/project/agent/env
     agent: string
     env: string
-    updateTime: number
+    recency: number
   }
   let showSessionMenu = $state(false)
   let sessionMenuLoading = $state(false)
@@ -700,24 +702,24 @@
       const res = await apiFetch(`/api/projects/${pid}/sessions`)
       if (res.ok) {
         const data = await res.json()
-        menuSessions = ((Array.isArray(data) ? data : []) as { id?: string; update_time?: number }[])
+        menuSessions = ((Array.isArray(data) ? data : []) as Session[])
           .map((s) => {
             const parts = (s.id || '').split('/')
             if (parts.length < 4) return null
             return {
-              id: s.id as string,
+              id: s.id,
               agent: parts[2],
               env: parts.slice(3).join('/'),
-              updateTime: s.update_time || 0,
+              recency: recencyOf(s),
             }
           })
           .filter((s): s is MenuSession => s !== null)
           .sort((a, b) => {
-            // current session first, then most recently updated
+            // current session first, then most recently active
             const ca = a.id === sessionKey ? 0 : 1
             const cb = b.id === sessionKey ? 0 : 1
             if (ca !== cb) return ca - cb
-            return b.updateTime - a.updateTime
+            return b.recency - a.recency
           })
       }
     } catch (err) {

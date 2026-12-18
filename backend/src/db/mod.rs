@@ -13,7 +13,10 @@ mod issue_store;
 mod skills_store;
 
 pub use session_store::SessionRecord;
+pub use session_store::SessionListItem;
 pub use session_store::SessionStore;
+pub use session_store::session_recency;
+pub use session_store::sort_by_recency;
 pub use session_store::slugify;
 pub use session_store::sanitize_segment;
 pub use settings_store::SettingsStore;

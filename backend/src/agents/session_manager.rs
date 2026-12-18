@@ -21,7 +21,7 @@ use crate::runtime::{
 };
 use crate::runtime::SharedSshHandle;
 use crate::agents::types::*;
-use crate::db::{SessionRecord, SessionStore, ApprovalStore, DecisionRecord, slugify, sanitize_segment};
+use crate::db::{SessionListItem, SessionRecord, SessionStore, ApprovalStore, DecisionRecord, session_recency, sort_by_recency, slugify, sanitize_segment};
 use crate::events::EventBus;
 use crate::logging::is_session_log_enabled;
 use crate::projects::manager::ProjectManager;
@@ -40,9 +40,10 @@ pub struct SessionManager {
     /// decision (approval or AskUserQuestion), keyed by session.
     pending_controls: Arc<DashMap<SessionId, PendingControlInfo>>,
     /// Last activity (unix ms) per session — bumped on every agent stream
-    /// event and every delivered user message. In-memory only; the idle
-    /// scanner falls back to the record's persisted update_time (e.g. after
-    /// a backend restart) until the first event re-seeds it.
+    /// event, every delivered user message, and every served history read
+    /// (the user opened the session page). In-memory only; the idle scanner
+    /// and the session lists fall back to the record's persisted update_time
+    /// (e.g. after a backend restart) until the first event re-seeds it.
     last_activity: Arc<DashMap<SessionId, u64>>,
     /// Latest WS Origin header per project key ("org/project/agent"). The idle
     /// notifier composes session URLs from it so links work from wherever the
@@ -1304,29 +1305,10 @@ impl SessionManager {
         count_running_sessions(&self.sessions, None)
     }
 
-    /// List all sessions from redb (including completed/historical)
-    pub fn list_all_sessions(&self) -> Vec<SessionRecord> {
-        let remote_keywords = self.remote_keywords();
-        match self.store.list() {
-            Ok(entries) => entries.into_iter().map(|(_key, mut r)| {
-                // For running/waiting_approval sessions, check if the process is still alive
-                let needs_check = r.status == "running" || r.status == "waiting_approval";
-                if needs_check {
-                    if let Some(pid) = r.pid {
-                        let is_remote = remote_keywords.contains(&r.keyword);
-                        let session_id = SessionId(_key.clone());
-                        if !self.is_process_alive(is_remote, pid, &session_id) {
-                            r.status = "stopped".to_string();
-                        }
-                    }
-                }
-                r
-            }).collect(),
-            Err(e) => {
-                tracing::error!("Failed to list sessions from store: {}", e);
-                Vec::new()
-            }
-        }
+    /// List all sessions from redb (including completed/historical), most
+    /// recent activity first — see `SessionListItem`.
+    pub fn list_all_sessions(&self) -> Vec<SessionListItem> {
+        self.list_stored_sessions(|_, _| true)
     }
 
     /// Sessions whose agent process is alive but has had no activity for at
@@ -1483,31 +1465,51 @@ impl SessionManager {
 
     /// List all sessions (including historical) for a project by project_id ("keyword/name").
     /// Reads from redb so it returns sessions that aren't currently running.
-    pub fn list_all_sessions_by_project_id(&self, project_id: &str) -> Vec<SessionRecord> {
+    pub fn list_all_sessions_by_project_id(&self, project_id: &str) -> Vec<SessionListItem> {
+        self.list_stored_sessions(|_, r| r.project_id.as_deref() == Some(project_id))
+    }
+
+    /// Stored sessions with liveness-corrected status and the in-memory
+    /// last-activity time attached (ordering only — nothing is written back),
+    /// most recent first.
+    fn list_stored_sessions(&self, keep: impl Fn(&str, &SessionRecord) -> bool) -> Vec<SessionListItem> {
         let remote_keywords = self.remote_keywords();
-        match self.store.list() {
-            Ok(entries) => entries
-                .into_iter()
-                .filter(|(_key, r)| r.project_id.as_deref() == Some(project_id))
-                .map(|(_key, mut r)| {
-                    let needs_check = r.status == "running" || r.status == "waiting_approval";
-                    if needs_check {
-                        if let Some(pid) = r.pid {
-                            let is_remote = remote_keywords.contains(&r.keyword);
-                            let session_id = SessionId(_key.clone());
-                            if !self.is_process_alive(is_remote, pid, &session_id) {
-                                r.status = "stopped".to_string();
-                            }
+        let entries = match self.store.list() {
+            Ok(entries) => entries,
+            Err(e) => {
+                tracing::error!("Failed to list sessions from store: {}", e);
+                return Vec::new();
+            }
+        };
+        let mut items: Vec<SessionListItem> = entries
+            .into_iter()
+            .filter(|(key, r)| keep(key, r))
+            .map(|(key, mut r)| {
+                // For running/waiting_approval sessions, check if the process is still alive
+                let needs_check = r.status == "running" || r.status == "waiting_approval";
+                let session_id = SessionId(key);
+                if needs_check {
+                    if let Some(pid) = r.pid {
+                        let is_remote = remote_keywords.contains(&r.keyword);
+                        if !self.is_process_alive(is_remote, pid, &session_id) {
+                            r.status = "stopped".to_string();
                         }
                     }
-                    r
-                })
-                .collect(),
-            Err(e) => {
-                tracing::error!("Failed to list sessions for project {}: {}", project_id, e);
-                Vec::new()
-            }
-        }
+                }
+                let last_activity = session_recency(self.last_activity.get(&session_id).map(|v| *v), &r);
+                SessionListItem { record: r, last_activity }
+            })
+            .collect();
+        sort_by_recency(&mut items);
+        items
+    }
+
+    /// Note that the user is using this session without the agent producing
+    /// anything (its page was opened). Ordering and idle detection read this;
+    /// it lives in memory only — never written back to the record.
+    pub fn record_activity(&self, session_id: &SessionId) {
+        self.last_activity
+            .insert(session_id.clone(), SessionRecord::now_millis());
     }
 
     /// Get a session by ID (in-memory, no output)

@@ -197,7 +197,8 @@ fn get_session_info(state: &AppState, key: &str) -> Option<(String, String)> {
                 .session_manager
                 .list_all_sessions()
                 .into_iter()
-                .find(|r| r.claude_session_id.as_deref() == Some(key))
+                .find(|item| item.record.claude_session_id.as_deref() == Some(key))
+                .map(|item| item.record)
         })?;
     // project_id is in "keyword/name" format — look up to get the actual filesystem path
     let working_dir = record.project_id.as_ref()
@@ -285,7 +286,8 @@ fn attribution_of(record: &SessionRecord) -> Attribution {
 /// --session-id/--resume argument against this index.
 fn build_uuid_index(state: &AppState) -> HashMap<String, Attribution> {
     let mut index = HashMap::new();
-    for record in state.session_manager.list_all_sessions() {
+    for item in state.session_manager.list_all_sessions() {
+        let record = &item.record;
         if let Some(uuid) = &record.claude_session_id {
             index.insert(uuid.clone(), attribution_of(&record));
         }

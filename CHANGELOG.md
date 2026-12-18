@@ -2,6 +2,10 @@
 
 Milletcode® multi-agent scheduling platform — every step forward, written down here. The Chinese edition lives in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## Unreleased
+
+- **Session lists ordered by recent use**: on the project page, the session overview and the session switcher menu, the session you opened or chatted with most recently comes first, and the list re-sorts every time you come back to it; a session you only opened to read counts too.
+
 ## v0.12.2
 
 - **Scroll further back in long conversations**: a new Conversation history section in Settings lets you raise how many messages and how much memory each session keeps, so a conversation with tens of thousands of messages can be read back to its very start (larger values mean long conversations use more memory); scrolling up now loads more at a time, which makes long conversations smoother to read.

@@ -7,6 +7,7 @@
   import SessionRow from './SessionRow.svelte'
   import AgentSelect from './AgentSelect.svelte'
   import { resumeSession } from '$lib/utils/sessionActions'
+  import { sortByRecent } from '$lib/pure/sessionOrder'
   import { apiFetch } from '$lib/api'
 
   interface Props {
@@ -46,7 +47,9 @@
     prompt: string
   } | null>(null)
 
-  const projectSessions = $derived(projectId ? $sessions.filter((s) => s.project_id === projectId) : [])
+  const projectSessions = $derived(
+    projectId ? sortByRecent($sessions.filter((s) => s.project_id === projectId)) : []
+  )
 
   onMount(async () => {
     // Load projects if not already in store

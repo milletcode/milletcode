@@ -1,4 +1,5 @@
 import { writable, derived } from 'svelte/store'
+import { sortByRecent } from '../pure/sessionOrder'
 import {
   DEBUG_RING_SIZE,
   appendLive,
@@ -55,6 +56,8 @@ export interface Session {
   output: string
   create_time: number
   update_time: number
+  /** Most recent activity (unix ms) as the backend has it in memory while it runs; not persisted, falls back to `update_time` */
+  last_activity?: number
   /** Last crash/error reason (stderr tail) — persisted on the record, cleared when the session runs again */
   last_error?: string | null
 }
@@ -68,9 +71,7 @@ export const sessionMessages = writable<Map<string, HistoryMessage[]>>(new Map()
 export const wsSessionMessages = writable<Map<string, HistoryMessage[]>>(new Map())
 
 // Derived stores
-export const sortedSessions = derived(sessions, ($sessions) =>
-  [...$sessions].sort((a, b) => b.update_time - a.update_time)
-)
+export const sortedSessions = derived(sessions, ($sessions) => sortByRecent($sessions))
 
 // Actions
 export function setSessions(s: Session[]) {

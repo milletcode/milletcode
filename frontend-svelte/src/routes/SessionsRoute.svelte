@@ -4,6 +4,7 @@
   import { StopCircle, Play, RefreshCw, Trash2 } from 'lucide-svelte'
   import { sessions, fetchSessions, releaseSession, viewMode, setViewMode, type Session } from '$lib/stores/session'
   import SessionRow from '$lib/components/SessionRow.svelte'
+  import { sortByRecent } from '$lib/pure/sessionOrder'
 
   interface Props {
     navigate: (path: string) => void
@@ -32,15 +33,9 @@
       : $sessions
   )
 
-  const listSessions = $derived(
-    [...filteredSessions].sort((a, b) => {
-      const at = (a as any).create_time || 0
-      const bt = (b as any).create_time || 0
-      return bt - at
-    })
-  )
+  const listSessions = $derived(sortByRecent(filteredSessions))
 
-  // path -> [project -> sessions], both levels sorted, sessions newest first
+  // path -> [project -> sessions]; paths and projects alphabetical, sessions most recent first
   const grouped = $derived.by<[string, [string, Session[]][]][]>(() => {
     const paths = new Map<string, Map<string, Session[]>>()
     for (const s of filteredSessions) {
@@ -59,10 +54,7 @@
         path,
         Array.from(projects.entries())
           .sort(([a], [b]) => a.localeCompare(b))
-          .map(([project, list]) => [
-            project,
-            [...list].sort((a, b) => (b.create_time || 0) - (a.create_time || 0)),
-          ]),
+          .map(([project, list]) => [project, sortByRecent(list)]),
       ])
   })
 
