@@ -2,9 +2,9 @@
 
 Milletcode® multi-agent scheduling platform — every step forward, written down here. The Chinese edition lives in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
-## Unreleased
+## v0.12.3
 
-- **Session lists ordered by recent use**: on the project page, the session overview and the session switcher menu, the session you opened or chatted with most recently comes first, and the list re-sorts every time you come back to it; a session you only opened to read counts too.
+- **Session lists ordered by recent use**: on the project page, the session overview and the session switcher menu, sessions are now sorted by how recently you used them, for a smoother experience.
 
 ## v0.12.2
 
