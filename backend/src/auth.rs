@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 
 use crate::AppState;
+use crate::api::version;
 
 /// One-time, short-lived tickets that authorize a WebSocket upgrade. Browsers
 /// cannot set an Authorization header on the WebSocket API, so the client
@@ -552,6 +553,21 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
+    // GET /api/version：正常登录态之外，还认 [changelog].password 作为 Bearer
+    //（密码留空 = 匿名放行），见 api::version::password_gate。未命中不在这里
+    // 拒绝，继续走下面的正常认证。
+    if path == "/api/version"
+        && version::password_gate(
+            &state.config_manager.config().changelog.password,
+            req.headers(),
+            req.extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|c| c.0),
+        )
+    {
+        return next.run(req).await;
+    }
+
     // NOTE: there is deliberately no MILLET_ENV=debug bypass here. This
     // machine is reachable from the internet through a gateway, and a dev
     // server running with debug env must not disable authentication.
@@ -977,13 +993,14 @@ mod tests {
         ] {
             assert!(is_public_path(p), "must be public: {p}");
         }
-        // 认证后才可见的路径不在公开集合
+        // 认证后才可见的路径不在公开集合（/api/version 另有 changelog 密码通道，见 auth_middleware）
         for p in [
             "/",
             "/api/sessions",
             "/api/settings",
             "/assets/index-abc.js",
             "/version.json",
+            "/api/version",
             "/api/captcha",
             "/login",
             "/oauth2",

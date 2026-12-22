@@ -333,6 +333,7 @@ Common entry points:
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/health` | Health check |
+| GET | `/api/version` | Version + edition (`community` / `enterprise`); requires login, or `Authorization: Bearer <changelog password>` |
 | GET | `/api/agents` | List configured agent instances |
 | GET | `/api/projects` | List discovered projects |
 | GET | `/api/sessions` | List all sessions |

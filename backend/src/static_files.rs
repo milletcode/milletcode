@@ -10,7 +10,7 @@ use rust_embed::Embed;
 struct Assets;
 
 /// Version string from the embedded dist/version.json — the same source the
-/// UI displays, so /api/health and the sidebar can never disagree.
+/// UI displays, so /api/version and the sidebar can never disagree.
 pub fn embedded_version() -> String {
     static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHE

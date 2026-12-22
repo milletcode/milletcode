@@ -25,11 +25,15 @@ mod skills;
 mod slash_commands;
 mod terminal;
 pub(crate) mod uploads;
+pub(crate) mod version;
 
 pub fn create_router(state: Arc<AppState>) -> Router<()> {
     let mut router: Router<Arc<AppState>> = Router::new()
         // API routes
         .route("/api/health", get(health::health_check))
+        // 版本号 + 社区版 / 企业版（编译期由 LICENSE 判定）。需登录态，或
+        // Authorization: Bearer <changelog 密码>（密码留空则匿名），见 auth::auth_middleware
+        .route("/api/version", get(version::version_info))
         .route("/api/logout", get(logout::logout))
         .route("/api/auth/login", post(auth::login))
         .route("/api/captcha", get(auth::captcha))

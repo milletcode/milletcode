@@ -28,11 +28,11 @@ use crate::AppState;
 /// 一律 429（正确密码也拒，计数防止爆破者继续试探）。成功命中即清零。
 /// 与登录端点（LOGIN_MAX_FAILURES=5/15min）同一策略——本端点是独立的
 /// 免登录密码门，缺这层时曾实测 29 req/s 无限速在线爆破。
-const CHANGELOG_MAX_FAILURES: usize = 5;
+pub(crate) const CHANGELOG_MAX_FAILURES: usize = 5;
 const CHANGELOG_FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
-struct FailureLimiter {
+pub(crate) struct FailureLimiter {
     hits: Mutex<HashMap<String, Vec<Instant>>>,
 }
 
@@ -56,15 +56,15 @@ impl FailureLimiter {
         kept
     }
 
-    fn is_throttled(&self, key: &str) -> bool {
+    pub(crate) fn is_throttled(&self, key: &str) -> bool {
         self.prune(key, Instant::now()).len() >= CHANGELOG_MAX_FAILURES
     }
 
-    fn record_failure(&self, key: &str) {
+    pub(crate) fn record_failure(&self, key: &str) {
         self.hits.lock().unwrap().entry(key.to_string()).or_default().push(Instant::now());
     }
 
-    fn clear(&self, key: &str) {
+    pub(crate) fn clear(&self, key: &str) {
         self.hits.lock().unwrap().remove(key);
     }
 }
@@ -150,7 +150,7 @@ fn changelog_response(password: &str, expected: &str) -> Response {
 }
 
 /// 恒时比较（长度差异会泄露，对这种密码门无关紧要）。
-fn passwords_match(a: &str, b: &str) -> bool {
+pub(crate) fn passwords_match(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }

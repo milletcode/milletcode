@@ -410,6 +410,7 @@ Base URL: `http://host:3030`. All routes require auth unless listed as public (s
 | GET/PUT | `/api/skills/*` | Official & third-party skills management |
 | GET | `/api/pending`, `/api/approvals` | Pending approvals / decision history |
 | GET | `/api/health` | Health check |
+| GET | `/api/version` | Version number + edition (`community` / `enterprise`, decided at compile time from the repo-root LICENSE: AGPL = community). Requires a logged-in session, or `Authorization: Bearer <[changelog].password>` (empty password = anonymous) |
 | POST | `/api/ws-ticket` | Mint a one-time WebSocket ticket |
 
 ### Uploads / Terminals / Debug

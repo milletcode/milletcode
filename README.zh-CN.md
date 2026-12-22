@@ -332,6 +332,7 @@ claude = "/home/dev/.local/bin/claude"   # 远程主机上的 CLI 路径
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | 健康检查 |
+| GET | `/api/version` | 版本号与版本类型（`community` / `enterprise`）；需登录，或带 `Authorization: Bearer <changelog 密码>` |
 | GET | `/api/agents` | 列出已配置的智能体实例 |
 | GET | `/api/projects` | 列出发现的项目 |
 | GET | `/api/sessions` | 列出全部会话 |

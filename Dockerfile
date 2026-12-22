@@ -19,7 +19,7 @@ COPY frontend-svelte/ ./
 # 构建期重写 version.json。仓库里签入的 frontend-svelte/public/version.json 是上一次
 # 发版时的快照（由 scripts/generate-version.sh 生成后提交），而构建上下文里没有 .git，
 # 那个脚本在镜像里跑不起来 —— 直接读签入值就等于每个镜像都印着同一个旧版本号
-# （前端 Sidebar 和 /api/health 读的都是这份 version.json）。
+# （前端 Sidebar 和 /api/version 读的都是这份 version.json）。
 # 所以 version 由 CI 通过 build arg 传进来：
 #   GIT_VERSION ← 版本号本身：stable 线取 ${DRONE_TAG}（tag 即版本号），
 #                 dev / master 线取 ${DRONE_COMMIT_BRANCH/\//-}-${DRONE_COMMIT_SHA:0:8}
@@ -69,6 +69,9 @@ COPY backend/ ./backend/
 # 更新日志正文嵌进二进制，缺任一文件 cargo 直接编译失败（changelog 功能
 # 上线时踩过；2026-11 双语拆分又踩了 zh-CN 这份没 COPY 的同一坑）。
 COPY CHANGELOG.md CHANGELOG.zh-CN.md ./
+# LICENSE 同理：backend/src/edition.rs 用 include_str! 嵌入它在编译期判定
+# 社区版（AGPL）/ 企业版（GET /api/version），缺文件直接编译失败。
+COPY LICENSE ./
 
 # 复制前端构建产物到 WORKDIR(/src) 下的 frontend-svelte/dist，供 rust-embed 嵌入
 # 路径必须与上面 frontend 阶段的 WORKDIR 一致（vite 的 outDir 是项目根下的 dist）。
