@@ -1,4 +1,6 @@
-export interface Project {
+import type { HomeFlags } from '../lib/pure/homeCatalog'
+
+export interface Project extends HomeFlags {
   id: string
   name: string
   path: string

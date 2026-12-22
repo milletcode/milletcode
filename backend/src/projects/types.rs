@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use crate::projects::app_type::HomeFlags;
+
 /// Absolute filesystem path to a project.
 /// Stores keyword:path to uniquely identify projects from different discovery_paths
 /// even if they point to the same filesystem location.
@@ -60,8 +62,10 @@ pub struct Project {
     pub hostname: String,
     /// Remote mode: "" = local, "ssh" = SSH remote (future: "s3"/"grpc"/"nfs")
     pub remote_mode: String,
-    /// Whether this path is a mobile project root (HarmonyOS/iOS/Android)
-    pub is_mobile_home: bool,
+    /// Project-home kinds of the discovery root this project lives in
+    /// (mobile / desktop / game / math), flattened as `is_*_home` booleans
+    #[serde(flatten)]
+    pub home: HomeFlags,
     /// Project description (from README.md)
     pub description: String,
     /// Last modified date

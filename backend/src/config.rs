@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use dirs;
 use serde::{Deserialize, Serialize};
 
+use crate::projects::app_type::{HomeFlags, HomeKind};
 
 // ---------------------------------------------------------------------------
 // SSH global configuration
@@ -186,6 +187,17 @@ pub struct SshOverride {
     pub config_path: String,
 }
 
+/// A discovery path with `~` expanded to the local home directory (local paths
+/// only — remote paths keep `~` for the remote host to resolve).
+#[derive(Debug, Clone)]
+pub struct ResolvedDiscoveryPath {
+    pub path: PathBuf,
+    pub hostname: String,
+    pub remote_mode: String,
+    pub ssh_config_path: String,
+    pub home: HomeFlags,
+}
+
 /// Discovery path configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryPath {
@@ -197,9 +209,10 @@ pub struct DiscoveryPath {
     /// Remote mode: "" = local, "ssh" = SSH remote (future: "s3"/"grpc"/"nfs")
     #[serde(default)]
     pub remote_mode: String,
-    /// Whether this path is a mobile project root (HarmonyOS/iOS/Android)
-    #[serde(default)]
-    pub is_mobile_home: bool,
+    /// Project-home kinds (mobile / desktop / game / math). Flattened so the
+    /// config file and /api/config keep the four flat `is_*_home` booleans.
+    #[serde(flatten)]
+    pub home: HomeFlags,
     /// Whether to sync ~/.claude/settings.json to this remote host during the
     /// startup sync. Default: true. Setting false only skips that best-effort
     /// startup pass — an explicit model switch or GPT API save still writes.
@@ -331,21 +344,17 @@ impl Default for ProjectConfig {
 }
 
 impl ProjectConfig {
-    /// Check if a keyword is a mobile discovery root
-    pub fn is_mobile_root(&self, keyword: &str) -> bool {
-        self.discovery_paths
-            .get(keyword)
-            .map(|dp| dp.is_mobile_home)
-            .unwrap_or(false)
-    }
-
-    /// Get list of mobile discovery root keywords
-    pub fn mobile_discovery_roots(&self) -> Vec<String> {
-        self.discovery_paths
+    /// Keywords of discovery roots marked as the given home kind (sorted, so error
+    /// messages list them in a stable order).
+    pub fn keywords_with_kind(&self, kind: HomeKind) -> Vec<String> {
+        let mut keywords: Vec<String> = self
+            .discovery_paths
             .iter()
-            .filter(|(_, dp)| dp.is_mobile_home)
+            .filter(|(_, dp)| dp.home.allows(kind))
             .map(|(k, _)| k.clone())
-            .collect()
+            .collect();
+        keywords.sort();
+        keywords
     }
 
     /// Get the DiscoveryPath configuration for a keyword
@@ -1055,7 +1064,7 @@ fn default_project_discovery_paths() -> HashMap<String, DiscoveryPath> {
         path: "~/Codes".to_string(),
         hostname: String::new(),
         remote_mode: String::new(),
-        is_mobile_home: false,
+        home: HomeFlags::default(),
         sync_settings: true,
         sync_models: true,
         ssh: None,
@@ -1210,10 +1219,10 @@ impl ConfigManager {
     }
 
     /// Expand ~ in paths to home directory
-    /// Returns HashMap<keyword, (path, hostname, remote_mode, ssh_config_path, is_mobile_home)>
+    /// Returns HashMap<keyword, ResolvedDiscoveryPath>
     /// Note: For remote paths (remote_mode == "ssh"), ~ is NOT expanded locally
     /// to allow the remote host to resolve it correctly.
-    pub fn resolve_project_discovery_paths(&self) -> HashMap<String, (PathBuf, String, String, String, bool)> {
+    pub fn resolve_project_discovery_paths(&self) -> HashMap<String, ResolvedDiscoveryPath> {
         let config = self.config.lock();
         let global_ssh_config = resolve_ssh_config_path(&config.ssh.config_path);
 
@@ -1229,7 +1238,14 @@ impl ConfigManager {
                         let ssh_config = v.ssh.as_ref()
                             .map(|s| resolve_ssh_config_path(&s.config_path))
                             .unwrap_or_else(|| global_ssh_config.clone());
-                        (k.clone(), (PathBuf::from(&v.path), v.hostname.clone(), v.remote_mode.clone(), ssh_config, v.is_mobile_home))
+                        let resolved = ResolvedDiscoveryPath {
+                            path: PathBuf::from(&v.path),
+                            hostname: v.hostname.clone(),
+                            remote_mode: v.remote_mode.clone(),
+                            ssh_config_path: ssh_config,
+                            home: v.home,
+                        };
+                        (k.clone(), resolved)
                     })
                     .collect();
             }
@@ -1260,7 +1276,14 @@ impl ConfigManager {
                 let ssh_config = dp.ssh.as_ref()
                     .map(|s| resolve_ssh_config_path(&s.config_path))
                     .unwrap_or_else(|| global_ssh_config.clone());
-                (keyword.clone(), (expanded_path, dp.hostname.clone(), dp.remote_mode.clone(), ssh_config, dp.is_mobile_home))
+                let resolved = ResolvedDiscoveryPath {
+                    path: expanded_path,
+                    hostname: dp.hostname.clone(),
+                    remote_mode: dp.remote_mode.clone(),
+                    ssh_config_path: ssh_config,
+                    home: dp.home,
+                };
+                (keyword.clone(), resolved)
             })
             .collect()
     }
@@ -1735,5 +1758,24 @@ mod init_config_template_tests {
         for p in paths.values() {
             assert!(p.hostname.is_empty() && p.remote_mode.is_empty());
         }
+    }
+
+    /// 老配置只写了 is_mobile_home：其余三类必须默认 false，序列化仍是四个平铺键。
+    #[test]
+    fn legacy_discovery_path_with_only_mobile_flag_parses() {
+        let dp: DiscoveryPath = toml::from_str(
+            "path = \"~/Codes/mobile\"\nhostname = \"h\"\nis_mobile_home = true\n",
+        )
+        .unwrap();
+        assert!(dp.home.is_mobile_home);
+        assert!(!dp.home.is_desktop_home && !dp.home.is_game_home && !dp.home.is_math_home);
+        assert!(dp.sync_settings && dp.sync_models);
+        assert_eq!(dp.path, "~/Codes/mobile");
+
+        let json = serde_json::to_value(&dp).unwrap();
+        for key in ["is_mobile_home", "is_desktop_home", "is_game_home", "is_math_home"] {
+            assert!(json.get(key).is_some(), "{key} must stay a flat key");
+        }
+        assert_eq!(json["is_desktop_home"], serde_json::Value::Bool(false));
     }
 }

@@ -2,6 +2,10 @@
 
 Milletcode® multi-agent scheduling platform — every step forward, written down here. The Chinese edition lives in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## Unreleased
+
+- **More project home types**: besides mobile, a directory can now be marked for desktop, game or math projects, and creating a project there offers a matching recommended stack (macOS, cross-platform desktop, major game engines, math typesetting libraries) — plus a Free type with no preset stack
+
 ## v0.12.3
 
 - **Session lists ordered by recent use**: on the project page, the session overview and the session switcher menu, sessions are now sorted by how recently you used them, for a smoother experience.

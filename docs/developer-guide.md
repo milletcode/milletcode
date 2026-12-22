@@ -203,7 +203,10 @@ max_total_sessions = "auto"
 path = "~/Codes/milletcode"
 hostname = ""                  # empty = local
 remote_mode = ""               # "ssh" for remote groups
-is_mobile_home = false
+is_mobile_home = false         # project-home kinds: which app types "New project" offers here
+is_desktop_home = false
+is_game_home = false
+is_math_home = false
 sync_settings = true
 sync_models = true
 

@@ -5,6 +5,7 @@ use dashmap::DashMap;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ConfigManager;
+use crate::projects::app_type::HomeFlags;
 use crate::projects::discovery;
 use crate::projects::types::{Project, ProjectPath};
 
@@ -143,7 +144,7 @@ impl ProjectManager {
             name: "installer".to_string(),
             hostname: String::new(),
             remote_mode: String::new(),
-            is_mobile_home: false,
+            home: HomeFlags::default(),
             description: INTERNAL_SKILLS_DESC.to_string(),
             last_modified: String::new(),
             keyword: "skills".to_string(),
@@ -165,7 +166,7 @@ impl ProjectManager {
             name: "skills".to_string(),
             hostname: hostname.to_string(),
             remote_mode: "ssh".to_string(),
-            is_mobile_home: false,
+            home: HomeFlags::default(),
             description: INTERNAL_SKILLS_DESC.to_string(),
             last_modified: String::new(),
             keyword: keyword.to_string(),
@@ -265,7 +266,7 @@ impl ProjectManager {
         let paths = self.config.resolve_project_discovery_paths();
         paths
             .into_iter()
-            .filter(|(_, (_, _, remote_mode, _, _))| remote_mode == "ssh")
+            .filter(|(_, dp)| dp.remote_mode == "ssh")
             .map(|(keyword, _)| keyword)
             .collect()
     }

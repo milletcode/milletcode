@@ -59,6 +59,11 @@ claude = "/home/deploy/.local/bin/claude"   # 远程主机上 claude CLI 的绝�
 | `sync_models` | `true` | 是否允许该主机上的会话切换模型。设为 `false` 会隐藏界面上的模型选择器——适合远程 Claude 配置由其他系统托管的场景 |
 | `ssh.config_path` | `~/.ssh/config` | 这台主机专用的 SSH 配置文件路径 |
 | `is_mobile_home` | `false` | 标记为移动端项目根目录（HarmonyOS/iOS/Android 工作区） |
+| `is_desktop_home` | `false` | 标记为桌面项目根目录：新建项目时可选 macOS（SwiftUI）或跨平台（Tauri / Electron / Flutter） |
+| `is_game_home` | `false` | 标记为游戏项目根目录：新建项目时可选 Godot / Unity / Unreal |
+| `is_math_home` | `false` | 标记为数学项目根目录：新建项目时可选 KaTeX / MathJax / mathjs |
+
+四个开关可以同时打开。目录带任一「桌面 / 游戏 / 数学」标记时，新建项目里还会多一个 **Free** 类型（不限技术栈）；项目页的目录标签右上角会用角标标出类型，多种类型时并排显示，悬停可看名称。
 
 ## 4. 使用远程会话
 

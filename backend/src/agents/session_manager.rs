@@ -291,7 +291,7 @@ impl SessionManager {
         self.config
             .resolve_project_discovery_paths()
             .into_iter()
-            .filter(|(_, (_, _, remote_mode, _, _))| remote_mode == "ssh")
+            .filter(|(_, dp)| dp.remote_mode == "ssh")
             .map(|(keyword, _)| keyword)
             .collect()
     }
@@ -299,11 +299,13 @@ impl SessionManager {
     /// 按 discovery path keyword 构造远程连接上下文。回收残留进程不应该依赖项目
     /// 仍然存在：项目被删了，上一实例留在那台主机上的 agent 也不能永远跑着。
     fn remote_context_for_keyword(&self, keyword: &str) -> Option<crate::agents::RuntimeContext> {
-        let (_, (_, hostname, remote_mode, ssh_config_path, _)) = self
+        let dp = self
             .config
             .resolve_project_discovery_paths()
             .into_iter()
-            .find(|(k, _)| k == keyword)?;
+            .find(|(k, _)| k == keyword)
+            .map(|(_, dp)| dp)?;
+        let (hostname, remote_mode, ssh_config_path) = (dp.hostname, dp.remote_mode, dp.ssh_config_path);
         if remote_mode != "ssh" || hostname.is_empty() {
             return None;
         }

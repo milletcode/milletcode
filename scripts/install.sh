@@ -298,6 +298,9 @@ path = "${WS_CFG}"
 hostname = ""
 remote_mode = ""
 is_mobile_home = false
+is_desktop_home = false
+is_game_home = false
+is_math_home = false
 sync_settings = true
 sync_models = true
 EOF

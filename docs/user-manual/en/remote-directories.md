@@ -59,6 +59,11 @@ Restart the service (`launchctl unload` then `launchctl load ~/Library/LaunchAge
 | `sync_models` | `true` | Whether sessions on this host may switch models. `false` hides the model selector — for hosts whose Claude settings are managed elsewhere |
 | `ssh.config_path` | `~/.ssh/config` | Host-specific SSH config file path |
 | `is_mobile_home` | `false` | Mark as a mobile project root (HarmonyOS/iOS/Android workspace) |
+| `is_desktop_home` | `false` | Mark as a desktop project root: new projects can pick macOS (SwiftUI) or cross-platform (Tauri / Electron / Flutter) |
+| `is_game_home` | `false` | Mark as a game project root: new projects can pick Godot / Unity / Unreal |
+| `is_math_home` | `false` | Mark as a math project root: new projects can pick KaTeX / MathJax / mathjs |
+
+The four switches can be combined. A directory marked as desktop, game or math also offers a **Free** app type (no preset stack); the directory's tag in the project list carries a corner badge per kind, laid out side by side when there are several, each with its name on hover.
 
 ## 4. Using remote sessions
 

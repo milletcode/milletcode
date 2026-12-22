@@ -83,14 +83,15 @@ pub fn plan_nodes(config_manager: &ConfigManager, agent_id: &str) -> Vec<NodeTar
         explicit_agent_path: local_explicit,
     }];
 
-    let mut remotes: Vec<(String, (PathBuf, String, String, String, bool))> =
+    let mut remotes: Vec<(String, crate::config::ResolvedDiscoveryPath)> =
         config_manager.resolve_project_discovery_paths()
-        .into_iter()
-        .filter(|(_, (_, _, remote_mode, _, _))| remote_mode == "ssh")
-        .collect();
+            .into_iter()
+            .filter(|(_, dp)| dp.remote_mode == "ssh")
+            .collect();
     remotes.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (keyword, (_, hostname, _, ssh_config_path, _)) in remotes {
+    for (keyword, dp) in remotes {
+        let (hostname, ssh_config_path) = (dp.hostname, dp.ssh_config_path);
         if hostname.is_empty() {
             continue;
         }

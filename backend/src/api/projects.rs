@@ -4,13 +4,14 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::process::Command;
 use std::sync::Arc;
 
 use crate::AppState;
+use crate::projects::app_type;
+use crate::projects::app_type::HomeFlags;
 use crate::projects::discovery::build_ssh_args;
 use crate::projects::templates;
 use crate::projects::types::ProjectPath;
@@ -29,6 +30,8 @@ pub struct CreateProjectRequest {
     pub description: Option<String>,
     pub backend_lang: Option<String>,
     pub frontend_lang: Option<String>,
+    /// Second-level framework (swiftui / tauri / electron / flutter)
+    pub framework: Option<String>,
     pub style: Option<String>,
     #[serde(default)]
     pub languages: Vec<String>,  // backward compatibility
@@ -96,7 +99,8 @@ pub struct DiscoveryPathInfo {
     pub hostname: String,
     pub remote_mode: String,
     pub ssh_config_path: String,
-    pub is_mobile_home: bool,
+    #[serde(flatten)]
+    pub home: HomeFlags,
 }
 
 /// Return all discovery paths with their resolved full paths
@@ -104,13 +108,13 @@ pub async fn list_discovery_paths(State(state): State<Arc<AppState>>) -> impl In
     let resolved = state.config_manager.resolve_project_discovery_paths();
     let paths: Vec<DiscoveryPathInfo> = resolved
         .into_iter()
-        .map(|(keyword, (path, hostname, remote_mode, ssh_config_path, is_mobile_home))| DiscoveryPathInfo {
+        .map(|(keyword, dp)| DiscoveryPathInfo {
             name: keyword,
-            path: path.to_string_lossy().to_string(),
-            hostname,
-            remote_mode,
-            ssh_config_path,
-            is_mobile_home,
+            path: dp.path.to_string_lossy().to_string(),
+            hostname: dp.hostname,
+            remote_mode: dp.remote_mode,
+            ssh_config_path: dp.ssh_config_path,
+            home: dp.home,
         })
         .collect();
     (StatusCode::OK, Json(paths))
@@ -178,58 +182,89 @@ pub async fn create_project(
     Json(req): Json<CreateProjectRequest>,
 ) -> impl IntoResponse {
     let config = state.config_manager.config();
-    let mobile_roots = config.project.mobile_discovery_roots();
 
     // Resolve discovery paths (expand ~ to home dir for local, keep ~ for remote)
     let resolved_paths = state.config_manager.resolve_project_discovery_paths();
 
     // Find the base path and remote info for this keyword
-    let (base_path, hostname, remote_mode, ssh_config_path) = match resolved_paths.iter().find(|(keyword, _)| **keyword == req.keyword) {
-        Some((_, (path, hostname, remote_mode, ssh_config_path, _))) => {
-            (path.clone(), hostname.clone(), remote_mode.clone(), ssh_config_path.clone())
-        }
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "invalid keyword" })),
-            )
-                .into_response()
-        }
-    };
+    let (base_path, hostname, remote_mode, ssh_config_path, home) =
+        match resolved_paths.iter().find(|(keyword, _)| **keyword == req.keyword) {
+            Some((_, dp)) => (
+                dp.path.clone(),
+                dp.hostname.clone(),
+                dp.remote_mode.clone(),
+                dp.ssh_config_path.clone(),
+                dp.home,
+            ),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "invalid keyword" })),
+                )
+                    .into_response()
+            }
+        };
 
     let is_remote = remote_mode == "ssh";
-
-    // Validate mobile app types must be in mobile_discovery_roots
-    let is_mobile = matches!(req.app_type.as_str(), "harmonyos" | "ios" | "android");
-    if is_mobile && !mobile_roots.contains(&req.keyword) {
-        return (
+    let app_type = req.app_type.as_str();
+    let bad_request = |error: String| {
+        (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": format!("{} projects must be created in {:?} directory", req.app_type, mobile_roots)
-            })),
+            Json(serde_json::json!({ "error": error })),
         )
-            .into_response();
-    }
-
-    // Validate project name (devops uses same rules as web)
-    let name_regex = if req.app_type == "web" || req.app_type == "devops" {
-        Regex::new(r"^[a-z][a-z0-9-]*$").unwrap()
-    } else {
-        Regex::new(r"^[A-Z][a-zA-Z0-9]*$").unwrap()
+            .into_response()
     };
 
-    if !name_regex.is_match(&req.name) {
-        let hint = if req.app_type == "web" || req.app_type == "devops" {
-            "Web/DevOps project names must be lowercase with hyphens, starting with a letter"
-        } else {
-            "Mobile project names must be PascalCase (uppercase first letter)"
-        };
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": hint })),
-        )
-            .into_response();
+    if !app_type::is_known_app_type(app_type) {
+        return bad_request(format!("unknown app type: {app_type}"));
     }
+
+    // Validate the app type fits this discovery root
+    if let Some(kind) = app_type::required_home_kind(app_type) {
+        if !home.allows(kind) {
+            let roots = config.project.keywords_with_kind(kind);
+            return bad_request(format!(
+                "{app_type} projects must be created in {roots:?} directory"
+            ));
+        }
+    } else if app_type::is_free(app_type) && !home.has_free() {
+        let roots: Vec<String> = config
+            .project
+            .discovery_paths
+            .iter()
+            .filter(|(_, dp)| dp.home.has_free())
+            .map(|(k, _)| k.clone())
+            .collect();
+        return bad_request(format!(
+            "free projects must be created in a desktop, game or math directory ({roots:?})"
+        ));
+    }
+
+    // Validate project name (rule depends on app type)
+    if !app_type::name_pattern_for(app_type).is_match(&req.name) {
+        let hint = if app_type::uses_kebab_name(app_type) {
+            format!("{app_type} project names must be lowercase with hyphens, starting with a letter")
+        } else {
+            format!("{app_type} project names must be PascalCase (uppercase first letter)")
+        };
+        return bad_request(hint);
+    }
+
+    // Validate framework (only types with a second-level choice accept one)
+    let framework = req.framework.as_deref();
+    let framework = match (app_type::allowed_frameworks(app_type), framework) {
+        (None, Some(f)) => {
+            return bad_request(format!("{app_type} projects do not take a framework (got {f})"));
+        }
+        (Some(allowed), Some(f)) => {
+            if !allowed.iter().any(|(v, _)| *v == f) {
+                let values: Vec<&str> = allowed.iter().map(|(v, _)| *v).collect();
+                return bad_request(format!("{app_type} framework must be one of {values:?}"));
+            }
+            Some(f)
+        }
+        (_, None) => None,
+    };
 
     // Build languages list from new fields (backward compatibility)
     let languages = if !req.languages.is_empty() {
@@ -245,13 +280,9 @@ pub async fn create_project(
         langs
     };
 
-    // Validate at least one language
-    if languages.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "at least one language required" })),
-        )
-            .into_response();
+    // Validate at least one language (free projects have no preset stack)
+    if languages.is_empty() && !app_type::is_free(app_type) {
+        return bad_request("at least one language required".to_string());
     }
 
     // Allocate ports
@@ -264,6 +295,7 @@ pub async fn create_project(
         &req.name,
         &req.app_type,
         &languages,
+        framework,
         req.description.as_deref(),
     );
     let project_json = templates::generate_project_json(
@@ -273,6 +305,7 @@ pub async fn create_project(
         req.backend_lang.as_deref(),
         req.frontend_lang.as_deref(),
         req.style.as_deref(),
+        framework,
         frontend_port,
         backend_port,
     );
@@ -641,7 +674,7 @@ pub async fn delete_project(
             .resolve_project_discovery_paths()
             .into_iter()
             .find(|(kw, _)| *kw == project.keyword)
-            .map(|(_, (_, _, _, cfg, _))| cfg)
+            .map(|(_, dp)| dp.ssh_config_path)
             .unwrap_or_default();
 
         let cmd = format!("rm -rf {target}");
@@ -705,9 +738,12 @@ pub async fn clone_project(
     // Find the base path for this keyword
     let (base_path, hostname, remote_mode, ssh_config_path) =
         match resolved_paths.iter().find(|(keyword, _)| **keyword == req.keyword) {
-            Some((_, (path, hostname, remote_mode, ssh_config_path, _))) => {
-                (path.clone(), hostname.clone(), remote_mode.clone(), ssh_config_path.clone())
-            }
+            Some((_, dp)) => (
+                dp.path.clone(),
+                dp.hostname.clone(),
+                dp.remote_mode.clone(),
+                dp.ssh_config_path.clone(),
+            ),
             None => {
                 return (
                     StatusCode::BAD_REQUEST,

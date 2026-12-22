@@ -3,6 +3,8 @@
   import { _ } from 'svelte-i18n'
   import { refreshProjects } from '$lib/stores/project'
   import { refreshBufferLimits } from '$lib/memoryBudget'
+  import type { HomeFlags } from '$lib/pure/homeCatalog'
+  import HomeBadge from './HomeBadge.svelte'
   import {
     MEMORY_LIMIT_MAX,
     followedMib,
@@ -16,10 +18,9 @@
     notifyPermissionState,
   } from '$lib/attention'
 
-  interface DiscoveryPathInfo {
+  interface DiscoveryPathInfo extends HomeFlags {
     path: string
     hostname: string
-    is_mobile_home: boolean
     ssh?: { config_path: string } | null
     paths?: Record<string, string>
   }
@@ -1430,9 +1431,7 @@
                   <span class="text-xs px-1.5 py-0.5 bg-gray-700 text-gray-300 rounded font-mono">
                     {dp.hostname || 'localhost'}
                   </span>
-                  {#if dp.is_mobile_home}
-                    <span class="text-xs" title={$_('settings.mobileProject')}>📱</span>
-                  {/if}
+                  <HomeBadge flags={dp} variant="inline" />
                 </div>
                 <div class="text-xs text-gray-500 font-mono">{dp.path}</div>
                 {#if dp.ssh}

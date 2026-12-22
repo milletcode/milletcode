@@ -1,7 +1,19 @@
 <script lang="ts">
   import { _ } from 'svelte-i18n'
+  import {
+    BACKEND_LANGS,
+    FRONTEND_LANGS,
+    STYLES,
+    appTypeDef,
+    appTypeGroups,
+    buildInitPrompt,
+    groupLabelKey,
+    namePatternFor,
+    namePlaceholderFor,
+    type AppTypeValue,
+    type HomeFlags,
+  } from '$lib/pure/homeCatalog'
 
-  type AppType = 'web' | 'devops' | 'harmonyos' | 'ios' | 'android'
   type CreateMode = 'create' | 'clone'
   type RepoProto = 'git' | 'https'
   type SubmitStep = 'idle' | 'creating' | 'initializing' | 'done'
@@ -9,37 +21,16 @@
   interface Props {
     discoveryRoot: string
     basePath: string
-    isMobileHome: boolean
+    homeFlags: HomeFlags
     onClose: () => void
     onCreated: () => void
   }
 
-  let { discoveryRoot, basePath, isMobileHome, onClose, onCreated }: Props = $props()
+  let { discoveryRoot, basePath, homeFlags, onClose, onCreated }: Props = $props()
 
-  const APP_TYPES: { value: AppType; labelKey: string }[] = [
-    { value: 'web', labelKey: 'projects.appTypeWeb' },
-    { value: 'devops', labelKey: 'projects.appTypeDevOps' },
-    ...(isMobileHome ? [
-      { value: 'harmonyos' as AppType, labelKey: 'projects.appTypeHarmonyOS' },
-      { value: 'ios' as AppType, labelKey: 'projects.appTypeIOS' },
-      { value: 'android' as AppType, labelKey: 'projects.appTypeAndroid' },
-    ] : []),
-  ]
-
-  const BACKEND_LANGS = ['Rust', 'Golang', 'Python', 'Java'] as const
-  const FRONTEND_LANGS = ['Svelte', 'React', 'Vue', 'ArkTS', 'Swift'] as const
-  const STYLES = ['tailwindcss'] as const
-
-  const DEFAULTS: Record<AppType, { backend: string; frontend: string | null }> = {
-    web: { backend: 'Rust', frontend: 'Svelte' },
-    devops: { backend: 'Golang', frontend: null },
-    ios: { backend: 'Rust', frontend: 'Swift' },
-    android: { backend: 'Java', frontend: null },
-    harmonyos: { backend: 'Rust', frontend: 'ArkTS' },
-  }
-
-  const WEB_NAME_RE = /^[a-z][a-z0-9-]*$/
-  const MOBILE_NAME_RE = /^[A-Z][a-zA-Z0-9]*$/
+  // Fixed per discovery root: base types always, then the kinds it is marked as.
+  const groups = $derived(appTypeGroups(homeFlags))
+  const showGroupTitles = $derived(groups.length > 1)
 
   const ZEN_OF_PYTHON = [
     'Beautiful is better than ugly.',
@@ -68,12 +59,14 @@
   }
 
   let mode = $state<CreateMode>('create')
-  let appType = $state<AppType>('web')
+  let appType = $state<AppTypeValue>('web')
+  let framework = $state<string | null>(null)
   let name = $state('')
   let description = $state('')
-  let backendLang = $state<string>('Rust')
-  let frontendLang = $state<string | null>('Svelte')
-  let style = $state<string>('tailwindcss')
+  // language values as the API and the skill expect them (rust, svelte, csharp, …)
+  let backendLang = $state<string | null>('rust')
+  let frontendLang = $state<string | null>('svelte')
+  let style = $state<string | null>('tailwindcss')
   let showAdvanced = $state(false)
   let repoUrl = $state('')
   let repoProto = $state<RepoProto>('git')
@@ -86,39 +79,42 @@
   let error = $state<string | null>(null)
   let zen = $state(randomZen())
 
-  const isMobile = $derived(appType !== 'web' && appType !== 'devops')
-  const nameRegex = $derived(isMobile ? MOBILE_NAME_RE : WEB_NAME_RE)
+  const def = $derived(appTypeDef(appType))
+  const frameworks = $derived(def?.frameworks ?? [])
+  const isFree = $derived(appType === 'free')
+  const nameRegex = $derived(namePatternFor(appType))
   const nameValid = $derived(name.length > 0 && nameRegex.test(name))
   const hasFrontend = $derived(frontendLang !== null)
+  // free projects have no preset stack; everything else needs at least one language
+  const languagesValid = $derived(isFree || backendLang !== null || frontendLang !== null)
 
-  // Update defaults when app type changes
-  function handleAppTypeChange(newType: AppType) {
-    appType = newType
-    const defaults = DEFAULTS[newType]
-    backendLang = defaults.backend
-    frontendLang = defaults.frontend
-    if (!defaults.frontend) {
-      style = ''
-    } else if (!style) {
-      style = 'tailwindcss'
-    }
+  // Switching type or framework resets the stack to the recommended one
+  function applyStack() {
+    const s = def?.stack(framework ?? null) ?? { backend: null, frontend: null, style: null }
+    backendLang = s.backend
+    frontendLang = s.frontend
+    style = s.style
   }
 
-  function buildInitPrompt(): string {
-    // Build the skill command with parameters
-    const params: string[] = [appType]
+  function handleAppTypeChange(newType: AppTypeValue) {
+    appType = newType
+    framework = appTypeDef(newType)?.frameworks?.[0]?.value ?? null
+    applyStack()
+  }
 
-    if (backendLang) params.push(`--backend ${backendLang.toLowerCase()}`)
-    if (frontendLang) params.push(`--frontend ${frontendLang.toLowerCase()}`)
-    if (style) params.push(`--style ${style.toLowerCase()}`)
-    if (description.trim()) params.push(`--description "${description.trim()}"`)
+  function handleFrameworkChange(value: string) {
+    framework = value
+    applyStack()
+  }
 
-    return `/milletcode-project-init ${params.join(' ')} ${name}`
+  function buildInitPromptText(): string {
+    return buildInitPrompt({ name, appType, framework, backend: backendLang, frontend: frontendLang, style, description })
   }
 
   async function handleSubmitCreate() {
     error = null
     if (!nameValid) { error = $_('projects.nameInvalid'); return }
+    if (!languagesValid) { error = $_('projects.selectAtLeastOneLanguage'); return }
 
     submitStep = 'creating'
     try {
@@ -131,9 +127,10 @@
           app_type: appType,
           keyword: discoveryRoot,
           description: description.trim() || null,
-          backend_lang: backendLang.toLowerCase(),
-          frontend_lang: frontendLang?.toLowerCase() || null,
-          style: style || null,
+          backend_lang: backendLang,
+          frontend_lang: frontendLang,
+          framework,
+          style,
         }),
       })
       const proj = await projRes.json().catch(() => ({}))
@@ -148,7 +145,7 @@
         body: JSON.stringify({
           project_id: proj.id,
           agent_id: 'claude',
-          prompt: buildInitPrompt(),
+          prompt: buildInitPromptText(),
           session_name: 'default',
           overwrite: true,
         }),
@@ -214,7 +211,7 @@
   const handleSubmit = $derived(mode === 'clone' ? handleSubmitClone : handleSubmitCreate)
   const canSubmit = $derived(mode === 'clone'
     ? repoUrl.trim().length > 0
-    : nameValid)
+    : nameValid && languagesValid)
   const isSubmitting = $derived(submitStep !== 'idle' && submitStep !== 'done')
 
   function handleBackdropClick(e: MouseEvent) {
@@ -222,9 +219,9 @@
   }
 
   function getSubmitButtonText(): string {
-    if (submitStep === 'creating') return '创建目录...'
-    if (submitStep === 'initializing') return '初始化...'
-    if (submitStep === 'done') return '完成'
+    if (submitStep === 'creating') return $_('projects.submitCreating')
+    if (submitStep === 'initializing') return $_('projects.submitInitializing')
+    if (submitStep === 'done') return $_('projects.submitDone')
     return mode === 'clone' ? $_('projects.clone') : $_('projects.create')
   }
 </script>
@@ -280,26 +277,56 @@
       </div>
 
       {#if mode === 'create'}
-        <!-- App Type -->
+        <!-- App Type (grouped by the kinds this directory is marked as) -->
         <div>
           <label class="block text-sm font-medium text-gray-300 mb-2">
             {$_('projects.appType')}
           </label>
-          <div class="grid grid-cols-5 gap-2">
-            {#each APP_TYPES as at}
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onclick={() => handleAppTypeChange(at.value)}
-                class="px-2 py-2 rounded-lg text-xs font-medium transition-colors border {appType === at.value
-                  ? 'bg-blue-600 text-white border-blue-500'
-                  : 'bg-gray-800 text-gray-400 hover:text-white border-gray-700'}"
-              >
-                {$_(at.labelKey)}
-              </button>
+          <div class="space-y-2">
+            {#each groups as group (group.group)}
+              {#if showGroupTitles}
+                <div class="text-[11px] uppercase tracking-wide text-gray-500">{$_(groupLabelKey(group.group))}</div>
+              {/if}
+              <div class="grid grid-cols-3 gap-2">
+                {#each group.types as at (at.value)}
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onclick={() => handleAppTypeChange(at.value)}
+                    class="px-2 py-2 rounded-lg text-xs font-medium transition-colors border truncate {appType === at.value
+                      ? 'bg-blue-600 text-white border-blue-500'
+                      : 'bg-gray-800 text-gray-400 hover:text-white border-gray-700'}"
+                  >
+                    {$_(at.labelKey)}
+                  </button>
+                {/each}
+              </div>
             {/each}
           </div>
         </div>
+
+        <!-- Framework (types with a second-level choice) -->
+        {#if frameworks.length > 0}
+          <div>
+            <label class="block text-sm font-medium text-gray-300 mb-2">
+              {$_('projects.framework')}
+            </label>
+            <div class="flex flex-wrap gap-2">
+              {#each frameworks as fw (fw.value)}
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onclick={() => handleFrameworkChange(fw.value)}
+                  class="px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border {framework === fw.value
+                    ? 'bg-blue-600 text-white border-blue-500'
+                    : 'bg-gray-800 text-gray-400 hover:text-white border-gray-700'}"
+                >
+                  {fw.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
 
         <!-- Project Name -->
         <div>
@@ -312,7 +339,7 @@
             value={name}
             oninput={(e) => (name = e.currentTarget.value)}
             disabled={isSubmitting}
-            placeholder={isMobile ? 'MyProject' : 'my-project'}
+            placeholder={namePlaceholderFor(appType)}
             class="w-full bg-gray-800 border rounded-lg px-3 py-2 text-sm text-white placeholder-gray-600 focus:outline-none transition-colors {name.length > 0 && !nameValid
               ? 'border-red-500 focus:border-red-500'
               : 'border-gray-700 focus:border-blue-500'}"
@@ -331,7 +358,7 @@
         <!-- Project Description -->
         <div>
           <label class="block text-sm font-medium text-gray-300 mb-2">
-            项目描述
+            {$_('projects.description')}
           </label>
           <textarea
             value={description}
@@ -339,7 +366,7 @@
             disabled={isSubmitting}
             maxlength={300}
             rows={3}
-            placeholder="简要描述项目用途（将用于初始化 Claude 会话）"
+            placeholder={$_('projects.descriptionPlaceholder')}
             class="w-full bg-gray-800 border border-gray-700 focus:border-blue-500 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-600 focus:outline-none transition-colors resize-none"
           ></textarea>
           <p class="mt-1 text-xs text-gray-500 text-right">
@@ -355,7 +382,7 @@
             disabled={isSubmitting}
             class="w-full flex items-center justify-center gap-2 text-sm text-gray-400 hover:text-white transition-colors"
           >
-            <span>高级选项</span>
+            <span>{$_('projects.advancedOptions')}</span>
             <svg
               xmlns="http://www.w3.org/2000/svg"
               viewBox="0 0 24 24"
@@ -373,19 +400,19 @@
             <!-- Backend Language -->
             <div>
               <label class="block text-sm font-medium text-gray-300 mb-2">
-                后端语言
+                {$_('projects.backendLang')}
               </label>
               <div class="flex flex-wrap gap-2">
-                {#each BACKEND_LANGS as lang}
+                {#each BACKEND_LANGS as lang (lang.value)}
                   <button
                     type="button"
                     disabled={isSubmitting}
-                    onclick={() => (backendLang = backendLang === lang ? '' : lang)}
-                    class="px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border {backendLang === lang
+                    onclick={() => (backendLang = backendLang === lang.value ? null : lang.value)}
+                    class="px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border {backendLang === lang.value
                       ? 'bg-purple-600 text-white border-purple-500'
                       : 'bg-gray-800 text-gray-400 hover:text-white border-gray-700'}"
                   >
-                    {lang}
+                    {lang.label}
                   </button>
                 {/each}
               </div>
@@ -394,41 +421,45 @@
             <!-- Frontend Language -->
             <div>
               <label class="block text-sm font-medium text-gray-300 mb-2">
-                前端语言
+                {$_('projects.frontendLang')}
               </label>
               <div class="flex flex-wrap gap-2">
-                {#each FRONTEND_LANGS as lang}
+                {#each FRONTEND_LANGS as lang (lang.value)}
                   <button
                     type="button"
                     disabled={isSubmitting}
-                    onclick={() => (frontendLang = frontendLang === lang ? null : lang)}
-                    class="px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border {frontendLang === lang
+                    onclick={() => (frontendLang = frontendLang === lang.value ? null : lang.value)}
+                    class="px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border {frontendLang === lang.value
                       ? 'bg-purple-600 text-white border-purple-500'
                       : 'bg-gray-800 text-gray-400 hover:text-white border-gray-700'}"
                   >
-                    {lang}
+                    {lang.label}
                   </button>
                 {/each}
               </div>
             </div>
 
+            {#if !languagesValid}
+              <p class="text-xs text-amber-400">{$_('projects.selectAtLeastOneLanguage')}</p>
+            {/if}
+
             <!-- Style Framework (only if frontend selected) -->
             {#if hasFrontend}
               <div>
                 <label class="block text-sm font-medium text-gray-300 mb-2">
-                  样式框架
+                  {$_('projects.styleFramework')}
                 </label>
                 <div class="flex flex-wrap gap-2">
-                  {#each STYLES as s}
+                  {#each STYLES as s (s.value)}
                     <button
                       type="button"
                       disabled={isSubmitting}
-                      onclick={() => (style = style === s ? '' : s)}
-                      class="px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border {style === s
+                      onclick={() => (style = style === s.value ? null : s.value)}
+                      class="px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border {style === s.value
                         ? 'bg-purple-600 text-white border-purple-500'
                         : 'bg-gray-800 text-gray-400 hover:text-white border-gray-700'}"
                     >
-                      {s}
+                      {s.label}
                     </button>
                   {/each}
                 </div>

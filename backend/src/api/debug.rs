@@ -339,9 +339,8 @@ struct RemoteHost {
 /// Multiple keywords may share one host — dedupe by hostname.
 fn remote_hosts(state: &AppState) -> Vec<RemoteHost> {
     let mut hosts: Vec<RemoteHost> = Vec::new();
-    for (_, (_, hostname, remote_mode, ssh_config, _)) in
-        state.config_manager.resolve_project_discovery_paths()
-    {
+    for (_, dp) in state.config_manager.resolve_project_discovery_paths() {
+        let (hostname, remote_mode, ssh_config) = (dp.hostname, dp.remote_mode, dp.ssh_config_path);
         if remote_mode != "ssh" || hostname.is_empty() {
             continue;
         }

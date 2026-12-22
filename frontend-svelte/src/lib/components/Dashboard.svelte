@@ -3,6 +3,8 @@
   import { _ } from 'svelte-i18n'
   import { projects, fetchProjects, refreshProjects, setActiveProject } from '$lib/stores/project'
   import { apiFetch } from '$lib/api'
+  import type { HomeFlags } from '$lib/pure/homeCatalog'
+  import HomeBadge from './HomeBadge.svelte'
   import NewProjectModal from './NewProjectModal.svelte'
 
   interface Props {
@@ -13,7 +15,7 @@
 
   let activeTag = $state<string | null>(null)
   let showCreateModal = $state(false)
-  let discoveryPaths = $state<{ name: string; path: string; remote_mode: string; is_mobile_home: boolean }[]>([])
+  let discoveryPaths = $state<(HomeFlags & { name: string; path: string; remote_mode: string })[]>([])
   let selectedIds = $state<Set<string>>(new Set())
   let showArchived = $state(false)
   let showWebOnly = $state(false)
@@ -206,7 +208,6 @@
       {#each tags as tag}
         {@const count = $projects.filter((p) => p.keyword === tag).length}
         {@const dp = discoveryPaths.find((d) => d.name === tag)}
-        {@const isMobile = dp?.is_mobile_home ?? false}
         {@const isSSH = dp?.remote_mode === 'ssh'}
         {@const activeColor = activeTag === tag ? (isSSH ? 'bg-blue-600 text-white' : 'bg-cyan-600 text-white') : ''}
         <button
@@ -216,12 +217,8 @@
             : 'bg-gray-800 text-gray-400 hover:text-white border border-gray-700'}"
         >
           {tag} ({count})
-          {#if isMobile}
-            <span class="absolute -top-1 -right-1 flex items-center justify-center w-4 h-4 bg-purple-600 rounded-full" title="Mobile">
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-2.5 h-2.5 text-white" aria-label="Mobile category">
-                <path d="M8 16.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75ZM5 3.75A2.75 2.75 0 0 1 7.75 1h4.5A2.75 2.75 0 0 1 15 3.75v12.5a2.75 2.75 0 0 1-2.75 2.75h-4.5A2.75 2.75 0 0 1 5 16.25V3.75ZM7.75 2.5a1.25 1.25 0 0 0-1.25 1.25v12.5c0 .69.56 1.25 1.25 1.25h4.5c.69 0 1.25-.56 1.25-1.25V3.75A1.25 1.25 0 0 0 12.25 2.5h-4.5Z"/>
-              </svg>
-            </span>
+          {#if dp}
+            <HomeBadge flags={dp} />
           {/if}
         </button>
       {/each}
@@ -409,7 +406,7 @@
   <NewProjectModal
     discoveryRoot={activeTag}
     basePath={basePath}
-    isMobileHome={currentDp?.is_mobile_home ?? false}
+    homeFlags={currentDp ?? {}}
     onClose={() => (showCreateModal = false)}
     onCreated={handleCreated}
   />

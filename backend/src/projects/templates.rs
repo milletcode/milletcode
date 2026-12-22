@@ -1,5 +1,7 @@
 /// Templates for generating Makefile and README.md for new projects.
 
+use crate::projects::app_type;
+
 /// Generate a Makefile based on selected languages and app type.
 /// Always includes: `dev`, `kill-ports`, `restart` targets.
 pub fn generate_makefile(
@@ -11,9 +13,11 @@ pub fn generate_makefile(
 ) -> String {
     let mut content = String::new();
 
-    // Determine which ports are needed
+    // Determine which ports are needed. Only web frontends and the four backend
+    // languages have a standard dev server command; swift / dart / csharp / cpp /
+    // gdscript get no ports at all (nothing listens on them).
     let has_backend = languages.iter().any(|l| matches!(l.as_str(), "rust" | "golang" | "python" | "java"));
-    let has_frontend = languages.iter().any(|l| matches!(l.as_str(), "react" | "vue" | "svelte" | "arkts" | "swift"));
+    let has_frontend = languages.iter().any(|l| matches!(l.as_str(), "react" | "vue" | "svelte" | "typescript" | "arkts"));
 
     // Header
     content.push_str(&format!("# {} Makefile\n\n", project_name));
@@ -45,13 +49,9 @@ pub fn generate_makefile(
 
     // frontend target
     if has_frontend {
-        let frontend_cmd = match languages.iter().find(|l| matches!(l.as_str(), "react" | "vue" | "svelte")).map(|s| s.as_str()) {
-            Some("react") | Some("vue") | Some("svelte") | None => "cd frontend && npm run dev -- --host 0.0.0.0 --port $(FRONTEND_PORT)",
-            _ => "@echo \"Frontend dev command not configured.\"",
-        };
         content.push_str("## 仅启动前端（绑定 0.0.0.0）\n");
         content.push_str("frontend:\n");
-        content.push_str(&format!("\t{}\n\n", frontend_cmd));
+        content.push_str("\tcd frontend && npm run dev -- --host 0.0.0.0 --port $(FRONTEND_PORT)\n\n");
     }
 
     // backend target
@@ -95,22 +95,28 @@ pub fn generate_readme(
     project_name: &str,
     app_type: &str,
     languages: &[String],
+    framework: Option<&str>,
     description: Option<&str>,
 ) -> String {
     let mut content = String::new();
 
     content.push_str(&format!("# {}\n\n", project_name));
 
-    let app_type_display = match app_type {
-        "web" => "Web",
-        "devops" => "DevOps",
-        "harmonyos" => "HarmonyOS",
-        "ios" => "iOS",
-        "android" => "Android",
-        _ => "Unknown",
-    };
+    let app_type_display = app_type::display_name(app_type);
 
-    content.push_str(&format!("{} application — {}\n\n", app_type_display, languages.join(", ")));
+    if languages.is_empty() {
+        content.push_str(&format!("{} application\n\n", app_type_display));
+    } else {
+        content.push_str(&format!("{} application — {}\n\n", app_type_display, languages.join(", ")));
+    }
+
+    if let Some(framework) = framework {
+        let framework_display = app_type::allowed_frameworks(app_type)
+            .and_then(|allowed| allowed.iter().find(|(v, _)| *v == framework))
+            .map(|(_, d)| *d)
+            .unwrap_or(framework);
+        content.push_str(&format!("Framework: {}\n\n", framework_display));
+    }
 
     if let Some(desc) = description {
         content.push_str(&format!("{}\n\n", desc));
@@ -139,6 +145,7 @@ pub fn generate_project_json(
     backend_lang: Option<&str>,
     frontend_lang: Option<&str>,
     style: Option<&str>,
+    framework: Option<&str>,
     frontend_port: u16,
     backend_port: u16,
 ) -> String {
@@ -156,9 +163,73 @@ pub fn generate_project_json(
         }
     });
 
+    if let Some(framework) = framework {
+        json["languages"]["framework"] = serde_json::Value::String(framework.to_string());
+    }
+
     if let Some(desc) = description {
         json["description"] = serde_json::Value::String(desc.to_string());
     }
 
     serde_json::to_string_pretty(&json).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn langs(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn typescript_frontend_gets_npm_dev_command() {
+        let makefile = generate_makefile("MyApp", "cross-platform", &langs(&["rust", "typescript"]), 5173, 3000);
+        assert!(makefile.contains("FRONTEND_PORT ?= 5173"));
+        assert!(makefile.contains("BACKEND_PORT ?= 3000"));
+        assert!(makefile.contains("npm run dev"));
+    }
+
+    #[test]
+    fn native_stacks_get_no_dev_servers() {
+        for language in ["gdscript", "csharp", "cpp", "dart", "swift"] {
+            let makefile = generate_makefile("MyGame", "godot", &langs(&[language]), 5173, 3000);
+            assert!(!makefile.contains("FRONTEND_PORT"), "{language}");
+            assert!(!makefile.contains("BACKEND_PORT"), "{language}");
+            assert!(makefile.contains("No dev servers configured."), "{language}");
+        }
+        // macOS (SwiftUI + Rust): only the Rust backend has a dev command.
+        let makefile = generate_makefile("MyApp", "macos", &langs(&["rust", "swift"]), 5173, 3000);
+        assert!(!makefile.contains("FRONTEND_PORT"));
+        assert!(makefile.contains("BACKEND_PORT ?= 3000"));
+        assert!(makefile.contains("cargo run"));
+    }
+
+    #[test]
+    fn free_project_without_languages_has_no_dev_servers() {
+        let makefile = generate_makefile("my-free", "free", &[], 5173, 3000);
+        assert!(makefile.contains("No dev servers configured."));
+        assert!(makefile.contains("No ports to kill."));
+    }
+
+    #[test]
+    fn readme_shows_display_name_and_framework() {
+        let readme = generate_readme("MyApp", "cross-platform", &langs(&["rust", "typescript"]), Some("tauri"), None);
+        assert!(readme.starts_with("# MyApp\n"));
+        assert!(readme.contains("Cross-platform application — rust, typescript"));
+        assert_eq!(readme.matches("Framework:").count(), 1);
+        assert!(readme.contains("Framework: Tauri"));
+    }
+
+    #[test]
+    fn project_json_records_framework_only_when_present() {
+        let with = generate_project_json("MyApp", "macos", None, Some("rust"), Some("swift"), None, Some("swiftui"), 5173, 3000);
+        let json: serde_json::Value = serde_json::from_str(&with).unwrap();
+        assert_eq!(json["languages"]["framework"], "swiftui");
+        assert_eq!(json["app_type"], "macos");
+
+        let without = generate_project_json("my-app", "web", None, Some("rust"), Some("svelte"), Some("tailwindcss"), None, 5173, 3000);
+        let json: serde_json::Value = serde_json::from_str(&without).unwrap();
+        assert!(json["languages"].get("framework").is_none());
+    }
 }

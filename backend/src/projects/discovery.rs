@@ -3,20 +3,29 @@ use std::path::{Path, PathBuf};
 
 use regex::Regex;
 
+use crate::config::ResolvedDiscoveryPath;
+use crate::projects::app_type::HomeFlags;
 use crate::projects::types::{Project, ProjectPath};
 
 /// Scan immediate subdirectories of each base path.
 /// A directory is considered a project if it contains a README.md.
 /// Supports both local paths and remote paths (format: "hostname:path")
-pub fn scan_projects(base_paths: &HashMap<String, (PathBuf, String, String, String, bool)>) -> Vec<Project> {
+pub fn scan_projects(base_paths: &HashMap<String, ResolvedDiscoveryPath>) -> Vec<Project> {
     let mut projects = Vec::new();
 
-    for (keyword, (base, hostname, remote_mode, ssh_config_path, is_mobile_home)) in base_paths {
+    for (keyword, resolved) in base_paths {
+        let ResolvedDiscoveryPath {
+            path: base,
+            hostname,
+            remote_mode,
+            ssh_config_path,
+            home,
+        } = resolved;
         // Scan local or remote directory
         let scanned = if remote_mode == "ssh" {
-            scan_remote_directory(base, keyword, hostname, remote_mode, ssh_config_path, *is_mobile_home)
+            scan_remote_directory(base, keyword, hostname, remote_mode, ssh_config_path, *home)
         } else {
-            scan_local_directory(base, keyword, *is_mobile_home)
+            scan_local_directory(base, keyword, *home)
         };
 
         projects.extend(scanned);
@@ -26,7 +35,7 @@ pub fn scan_projects(base_paths: &HashMap<String, (PathBuf, String, String, Stri
 }
 
 /// Scan local directory for projects
-fn scan_local_directory(base: &Path, keyword: &str, is_mobile_home: bool) -> Vec<Project> {
+fn scan_local_directory(base: &Path, keyword: &str, home: HomeFlags) -> Vec<Project> {
     let mut projects = Vec::new();
 
     let Ok(entries) = std::fs::read_dir(base) else {
@@ -89,7 +98,7 @@ fn scan_local_directory(base: &Path, keyword: &str, is_mobile_home: bool) -> Vec
             name,
             hostname: String::new(),
             remote_mode: String::new(),
-            is_mobile_home,
+            home,
             description,
             last_modified,
             keyword: keyword.to_string(),
@@ -141,7 +150,7 @@ pub(crate) fn build_ssh_args(hostname: &str, ssh_config_path: &str) -> Vec<Strin
 }
 
 /// Scan remote directory via SSH
-fn scan_remote_directory(base: &Path, keyword: &str, hostname: &str, remote_mode: &str, ssh_config_path: &str, is_mobile_home: bool) -> Vec<Project> {
+fn scan_remote_directory(base: &Path, keyword: &str, hostname: &str, remote_mode: &str, ssh_config_path: &str, home: HomeFlags) -> Vec<Project> {
     let mut projects = Vec::new();
 
     let base_str = base.to_string_lossy();
@@ -194,7 +203,7 @@ fn scan_remote_directory(base: &Path, keyword: &str, hostname: &str, remote_mode
             name: dir_name.to_string(),
             hostname: hostname.to_string(),
             remote_mode: remote_mode.to_string(),
-            is_mobile_home,
+            home,
             description,
             last_modified,
             keyword: keyword.to_string(),
