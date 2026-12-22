@@ -1,6 +1,6 @@
 # Milletcode User Manual (English)
 
-Milletcode is a self-hosted multi-agent orchestration platform that brings mainstream coding agents like Claude Code into a browser workbench. You create sessions, give the agent a task, and it reads and writes code, runs commands, and delivers results inside your project directory (local or on a remote host). File management, terminals, port forwarding and skill distribution all live in the same workbench.
+Milletcode is a self-hosted multi-agent orchestration platform that brings mainstream coding agents like Claude Code into a browser workbench. You create sessions, give the agent a task, and it reads and writes code, runs commands, and delivers results inside your project directory (local or on a remote host). File management, terminals and skill distribution all live in the same workbench.
 
 ## What's in this manual
 
@@ -17,12 +17,11 @@ Milletcode is a self-hosted multi-agent orchestration platform that brings mains
 
 ## Alpha feature security boundaries
 
-Terminal direct-connect and port forwarding are currently alpha features:
+Terminal direct-connect is currently an alpha feature:
 
-- Terminal direct-connect exposes the target environment's shell to the browser session;
-- Port forwarding maps remote service ports onto the visitor's local 127.0.0.1.
+- Terminal direct-connect exposes the target environment's shell to the browser session.
 
-Both effectively hand operational control of the target environment to workbench users. Enable them only on trusted networks and environments. Never expose the workbench port directly to the public internet — put TLS termination and access control (a reverse proxy) in front if you need remote access.
+It effectively hands operational control of the target environment to workbench users. Enable them only on trusted networks and environments. Never expose the workbench port directly to the public internet — put TLS termination and access control (a reverse proxy) in front if you need remote access.
 
 ## Feedback
 

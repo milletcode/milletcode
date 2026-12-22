@@ -5,13 +5,11 @@
   import { sessions, appendSessionMessage, appendWSMessage, setTurnComplete } from '$lib/stores/session'
   import { pendingInput, clearPendingInput } from '$lib/stores/approval'
   import { apiFetch } from '$lib/api'
-  import { ArrowLeftRight, Bell, Link as LinkIcon } from 'lucide-svelte'
-  import PortForward from './PortForward.svelte'
+  import { Bell, Link as LinkIcon } from 'lucide-svelte'
   import gitIcon from '../../assets/git-dark.svg'
 
   interface Props {
     sessionId: string
-    sessionKey?: string
     projectKey: string
     projectId?: string
     disabled?: boolean
@@ -22,7 +20,6 @@
 
   let {
     sessionId,
-    sessionKey,
     projectKey,
     projectId,
     disabled = false,
@@ -67,7 +64,6 @@
   let customCommands = $state<CustomCommand[]>([])
   let showOpsMenu = $state(false)
   let showGitMenu = $state(false)
-  let showPortForward = $state(false)
   let envLoading = $state(false)
   // 闲置提醒：本会话的启用开关，由后端持久化（redb）并在服务端扫描触发 —
   // 浏览器标签页关闭/休眠后依然生效。前端只负责读写这个开关。
@@ -1036,16 +1032,6 @@
       {/if}
     </div>
 
-    <!-- Port forward -->
-    <button
-      onclick={() => (showPortForward = true)}
-      disabled={disabled || !sessionKey}
-      class="p-1.5 bg-gray-800 border border-gray-700 rounded-lg text-gray-400 hover:text-gray-200 hover:bg-gray-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-      title={$_('portForward.title')}
-    >
-      <ArrowLeftRight class="w-4 h-4" />
-    </button>
-
     <!-- Project link -->
     <div class="relative" data-popover>
       <button
@@ -1391,10 +1377,6 @@
     </div>
   </div>
 </div>
-
-{#if showPortForward && sessionKey}
-  <PortForward sessionKey={sessionKey} onclose={() => (showPortForward = false)} />
-{/if}
 
 {#if showRestartConfirm}
   <div class="fixed inset-0 z-[60] flex items-center justify-center">

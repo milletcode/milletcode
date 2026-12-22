@@ -11,7 +11,6 @@ mod sanitize;
 mod static_files;
 mod stream_json;
 mod terminal;
-mod tunnel_frame;
 mod ws;
 
 use std::time::Duration;
@@ -87,12 +86,6 @@ pub struct AppState {
     pub login_throttle: std::sync::Arc<crate::auth::LoginThrottle>,
     /// Per-host throttle cache for remote (ssh) `ps` output in the debug panel
     pub remote_ps_cache: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, crate::api::debug::RemotePsCache>>>,
-    /// Port forwarding: workspace ports bridged to console-host listeners
-    pub port_forwards: std::sync::Arc<tokio::sync::Mutex<crate::runtime::port_forward::PortForwardManager>>,
-    /// millet-tunnel: user-side tunnels bridged over WS to workspace ports
-    pub tunnels: std::sync::Arc<tokio::sync::Mutex<crate::runtime::tunnel::TunnelManager>>,
-    /// /p/ 反代的 per-session SSH 连接缓存（避免每请求重建 SSH 连接）
-    pub proxy_ssh: std::sync::Arc<tokio::sync::Mutex<api::proxy::ProxySshCache>>,
     /// 技能包分发任务表（最近 20 条）
     pub skill_tasks: std::sync::Arc<crate::runtime::skills::SkillTaskRegistry>,
 }
@@ -288,9 +281,6 @@ async fn main() -> anyhow::Result<()> {
         captcha_store: std::sync::Arc::new(crate::auth::CaptchaStore::new()),
         login_throttle: std::sync::Arc::new(crate::auth::LoginThrottle::new()),
         remote_ps_cache: std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
-        port_forwards: std::sync::Arc::new(tokio::sync::Mutex::new(crate::runtime::port_forward::PortForwardManager::new())),
-        tunnels: std::sync::Arc::new(tokio::sync::Mutex::new(crate::runtime::tunnel::TunnelManager::new())),
-        proxy_ssh: std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         skill_tasks: std::sync::Arc::new(crate::runtime::skills::SkillTaskRegistry::default()),
     });
 

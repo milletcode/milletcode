@@ -4,6 +4,7 @@ Milletcode® multi-agent scheduling platform — every step forward, written dow
 
 ## Unreleased
 
+- **Port forwarding (alpha) removed**: this experimental feature has been retired — the port forwarding button in the message box and the "Port Open Mode" setting are gone. To reach a remote service port from your machine, use SSH's built-in forwarding (`ssh -L`)
 - **More project home types**: besides mobile, a directory can now be marked for desktop, game or math projects, and creating a project there offers a matching recommended stack (macOS, cross-platform desktop, major game engines, math typesetting libraries) — plus a Free type with no preset stack
 
 ## v0.12.3

@@ -552,53 +552,6 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
-    // /p/ reverse proxy: browser tab navigations cannot attach an Authorization
-    // header, so proxied links carry an HMAC signature in the query (minted by
-    // POST /api/forwards/proxy-link, bound to the session+port in the path).
-    // Relative asset requests drop the query during URL resolution, so the
-    // first validated request plants an HttpOnly cookie scoped to /p that
-    // authenticates the rest of the page's subresources. Invalid or missing
-    // credentials fall through to the normal auth checks below.
-    if path.starts_with("/p/") {
-        let query_token = req
-            .uri()
-            .query()
-            .and_then(|q| crate::runtime::web_proxy::query_param(q, "_pwt"))
-            .map(str::to_string);
-        let cookie_token = req
-            .headers()
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|c| crate::runtime::web_proxy::cookie_param(c, "_pwt"))
-            .map(str::to_string);
-        if let Some((session_key, port)) = crate::runtime::web_proxy::parse_proxy_path(&path) {
-            if let Some(token) = query_token.clone().or_else(|| cookie_token.clone()) {
-                let secret = crate::runtime::web_proxy::proxy_secret(&state.settings_store);
-                let now = chrono::Utc::now().timestamp();
-                if crate::runtime::web_proxy::verify_proxy_token(
-                    &secret,
-                    &token,
-                    &session_key,
-                    port,
-                    now,
-                ) {
-                    let mut resp = next.run(req).await;
-                    if query_token.is_some() && cookie_token.as_deref() != Some(token.as_str()) {
-                        let ttl = crate::runtime::web_proxy::token_exp(&token)
-                            .map(|exp| (exp - now).max(1))
-                            .unwrap_or(0);
-                        let cookie =
-                            format!("_pwt={token}; Path=/p; HttpOnly; SameSite=Lax; Max-Age={ttl}");
-                        if let Ok(v) = cookie.parse() {
-                            resp.headers_mut().append(header::SET_COOKIE, v);
-                        }
-                    }
-                    return resp;
-                }
-            }
-        }
-    }
-
     // NOTE: there is deliberately no MILLET_ENV=debug bypass here. This
     // machine is reachable from the internet through a gateway, and a dev
     // server running with debug env must not disable authentication.
@@ -606,12 +559,12 @@ pub async fn auth_middleware(
     // WebSocket upgrades: browsers cannot set custom headers on the WebSocket
     // API, so normal Basic auth can't apply. Exemption is restricted to
     // genuine handshake requests (see is_websocket_handshake) targeting the
-    // two real WS endpoints — each validates its own credential after the
-    // upgrade (terminal: per-session token subprotocol; tunnel: query token).
-    // Any other path — including REST routes merely carrying an
-    // `Upgrade: websocket` header — falls through to normal authentication.
+    // real WS endpoint — it validates its own credential after the upgrade
+    // (terminal: per-session token subprotocol). Any other path — including
+    // REST routes merely carrying an `Upgrade: websocket` header — falls
+    // through to normal authentication.
     if is_websocket_handshake(&req) {
-        if path == "/api/tunnels/connect" || is_terminal_ws_path(&path) {
+        if is_terminal_ws_path(&path) {
             return next.run(req).await;
         }
         let ticket = req
@@ -981,7 +934,6 @@ mod tests {
         assert!(!is_plain_public_path("/favicon.ico"));
         assert!(!is_plain_public_path("/sessions"));
         assert!(!is_plain_public_path("/projects/x/y"));
-        assert!(!is_plain_public_path("/p/org/proj/agent/sess/8080"));
         assert!(!is_plain_public_path("/api/sessions"));
     }
 

@@ -18,9 +18,9 @@ Milletcode is a self-hosted multi-agent orchestration platform: it brings mainst
 
 ## Alpha 特性说明 / Alpha features
 
-「终端直连」与「端口转发」目前为 alpha 特性，仍在持续打磨。请在受信任的网络与环境中使用，并遵循各文档中的安全边界说明。
+「终端直连」目前为 alpha 特性，仍在持续打磨。请在受信任的网络与环境中使用，并遵循各文档中的安全边界说明。
 
-Terminal direct-connect and port forwarding are currently alpha features under active development. Use them only in trusted networks and follow the security boundary notes in each guide.
+Terminal direct-connect is currently an alpha feature under active development. Use it only on trusted networks and follow the security boundary notes in each guide.
 
 ## 更多资料 / More
 

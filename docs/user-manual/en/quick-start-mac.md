@@ -57,7 +57,7 @@ For day-to-day development use `make dev`: backend on `127.0.0.1:3030` plus a ho
 
 ## Security notes (alpha features)
 
-Terminal direct-connect and port forwarding are alpha features — they hand operational control of the target environment to workbench users: the terminal exposes the target's shell, and port forwarding maps remote services onto the visitor's machine. Use them only on trusted networks. Never expose the workbench port directly to the public internet; put TLS termination and access control in front if you need remote access.
+Terminal direct-connect is an alpha feature — it hands operational control of the target environment to workbench users by exposing the target's shell. Use it only on trusted networks. Never expose the workbench port directly to the public internet; put TLS termination and access control in front if you need remote access.
 
 ## Next steps
 

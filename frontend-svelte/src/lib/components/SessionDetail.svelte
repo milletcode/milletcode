@@ -992,7 +992,6 @@
         {/if}
         <MessageInput
           sessionId={sessionKey || ''}
-          sessionKey={sessionKey || ''}
           projectKey={projectKey || ''}
           projectId={project?.id || ''}
           disabled={sessionKey ? $hasPendingControl(sessionKey) || $hasPendingQuestion(sessionKey) : false}

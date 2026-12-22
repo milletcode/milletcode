@@ -156,9 +156,6 @@
   let idleReminderEnabled = $state(true)
   let idleSeconds = $state(120)
   let idleSaving = $state(false)
-  // 端口打开方式：proxy = 反向代理（默认）；tunnel = 客户端隧道
-  let openMode = $state<'proxy' | 'tunnel'>('proxy')
-  let openModeSaving = $state(false)
   // 浏览器通知：本地开关 + 浏览器权限四态（unsupported/default/granted/denied）
   let notifyEnabled = $state(false)
   let notifyPerm = $state(notifyPermissionState())
@@ -189,7 +186,7 @@
 
   onMount(async () => {
     try {
-      const [agentsRes, settingsRes, gptApiRes, authRes, activeRoleRes, commandsRes, sshHostsRes, protectedRes, autoUpdateRes, openModeRes, idleReminderRes, skillsHistoryRes] = await Promise.all([
+      const [agentsRes, settingsRes, gptApiRes, authRes, activeRoleRes, commandsRes, sshHostsRes, protectedRes, autoUpdateRes, idleReminderRes, skillsHistoryRes] = await Promise.all([
         fetch('/api/agents').then((r) => r.json()),
         fetch('/api/settings').then((r) => r.json()),
         fetch('/api/config/gpt_api').then((r) => r.json()),
@@ -199,8 +196,6 @@
         fetch('/api/settings/ssh-hosts').then((r) => r.json()),
         fetch('/api/config/protected_commands').then((r) => r.json()),
         fetch('/api/config/auto_update').then((r) => r.json()),
-        // 未设置时 404，保持默认 proxy
-        fetch('/api/config/forwards.open_mode').then((r) => (r.ok ? r.json() : null)),
         fetch('/api/config/idle_reminder').then((r) => r.json()),
         fetch('/api/skills/history-count').then((r) => (r.ok ? r.json() : null)),
       ])
@@ -216,7 +211,6 @@
       if (Array.isArray(protectedRes.commands)) protectedCommands = protectedRes.commands.join('\n')
       if (typeof protectedRes.history_count === 'number') historyCount = protectedRes.history_count
       if (typeof autoUpdateRes.enabled === 'boolean') autoUpdate = autoUpdateRes.enabled
-      if (openModeRes === 'tunnel') openMode = 'tunnel'
       if (typeof idleReminderRes.enabled === 'boolean') idleReminderEnabled = idleReminderRes.enabled
       if (typeof idleReminderRes.idle_seconds === 'number') idleSeconds = idleReminderRes.idle_seconds
       if (typeof skillsHistoryRes?.count === 'number') skillsHistoryCount = skillsHistoryRes.count
@@ -229,24 +223,6 @@
       console.error('Failed to load settings:', err)
     }
   })
-
-  async function setOpenMode(mode: 'proxy' | 'tunnel') {
-    if (openModeSaving || openMode === mode) return
-    openModeSaving = true
-    try {
-      const res = await fetch('/api/config/forwards.open_mode', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        // 后端存 JSON 字符串值："proxy" / "tunnel"
-        body: JSON.stringify(mode),
-      })
-      if (res.ok) openMode = mode
-    } catch (err) {
-      console.error('Failed to set open mode:', err)
-    } finally {
-      openModeSaving = false
-    }
-  }
 
   async function toggleAutoUpdate() {
     if (autoUpdateSaving) return
@@ -847,46 +823,6 @@
         {:else if historyNote === 'failed'}
           <span class="text-xs text-red-400">{$_('settings.historySaveFailed')}</span>
         {/if}
-      </div>
-    </div>
-
-    <!-- Port open mode (端口打开方式) -->
-    <div class="bg-gray-900 rounded-xl border border-gray-800 p-6 mb-6">
-      <h3 class="text-lg font-semibold text-white mb-1">{$_('settings.openModeTitle')}</h3>
-      <p class="text-xs text-gray-500 mb-4">{$_('settings.openModeDesc')}</p>
-      <div class="space-y-3">
-        <label class="flex items-start gap-2 cursor-pointer select-none">
-          <input
-            type="radio"
-            name="port-open-mode"
-            checked={openMode === 'proxy'}
-            onchange={() => setOpenMode('proxy')}
-            disabled={openModeSaving}
-            class="mt-0.5 w-4 h-4 border-gray-600 bg-gray-700 text-blue-500 focus:ring-blue-500 focus:ring-offset-0"
-          />
-          <span>
-            <span class="block text-sm text-gray-300">{$_('settings.openModeProxy')}</span>
-            {#if openMode === 'proxy'}
-              <span class="block text-xs text-gray-500">{$_('settings.openModeProxyHint')}</span>
-            {/if}
-          </span>
-        </label>
-        <label class="flex items-start gap-2 cursor-pointer select-none">
-          <input
-            type="radio"
-            name="port-open-mode"
-            checked={openMode === 'tunnel'}
-            onchange={() => setOpenMode('tunnel')}
-            disabled={openModeSaving}
-            class="mt-0.5 w-4 h-4 border-gray-600 bg-gray-700 text-blue-500 focus:ring-blue-500 focus:ring-offset-0"
-          />
-          <span>
-            <span class="block text-sm text-gray-300">{$_('settings.openModeTunnel')}</span>
-            {#if openMode === 'tunnel'}
-              <span class="block text-xs text-gray-500">{$_('settings.openModeTunnelHint')}</span>
-            {/if}
-          </span>
-        </label>
       </div>
     </div>
 

@@ -69,12 +69,12 @@ The four switches can be combined. A directory marked as desktop, game or math a
 
 - Pick a project on the remote host and create a session as usual; all file operations and commands run on that host;
 - The session page links straight to that environment's terminal (alpha);
-- Use port forwarding (alpha) to map a remote service port onto your local browser for debugging.
+- To reach a service port on the remote host from your machine, forward it yourself with `ssh -L <local-port>:127.0.0.1:<remote-port> <host>`.
 
 ## Security boundaries
 
 - A remote directory means the agent can run arbitrary commands on that host — only attach hosts you own and trust;
-- Terminal direct-connect and port forwarding are alpha features: the terminal exposes the target's shell to the browser session, and port forwarding maps remote services onto the visitor's local 127.0.0.1. Use them only when the workbench and the remote host sit on trusted networks;
+- Terminal direct-connect is an alpha feature: the terminal exposes the target's shell to the browser session. Use it only when the workbench and the remote host sit on trusted networks;
 - SSH private keys never leave the machine running Milletcode; they are never sent to the browser.
 
 ## Next steps

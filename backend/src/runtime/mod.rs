@@ -4,13 +4,10 @@
 //! abstracting away the differences between local and remote execution.
 
 mod local;
-pub mod port_forward;
 mod process;
 mod sftp;
 pub mod skills;
 pub mod ssh;
-pub mod tunnel;
-pub mod web_proxy;
 
 pub use local::LocalRuntime;
 pub use process::{Process, ProcessControl};

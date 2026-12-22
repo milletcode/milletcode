@@ -33,7 +33,7 @@ Milletcode is a Rust + Svelte web application that manages multiple AI coding ag
 - **Project discovery** — automatically discovers projects by scanning configured directories (local or remote via SSH)
 - **Approval workflow** — handle agent permission requests from the UI
 - **Composite session keys** — human-readable identifiers like `org/project/agent-name/default`
-- **Built-in terminal, file browser, port forwards and SSH tunnels** — per-session and per-project tooling
+- **Built-in terminal and file browser** — per-session and per-project tooling
 - **Skills management** — install official skills or register third-party ones
 
 ### Architecture
@@ -51,7 +51,7 @@ Milletcode is a Rust + Svelte web application that manages multiple AI coding ag
 │  ├── SessionManager (in-memory + redb)      │
 │  ├── EventBus (broadcast channel)           │
 │  ├── ProjectManager (local + SSH discovery) │
-│  ├── Terminals / PortForwards / Tunnels     │
+│  ├── Terminals                              │
 │  └── Auth (login+session / Bearer token /   │
 │      oauth2_proxy)                          │
 └─────────────────────────────────────────────┘
@@ -352,7 +352,6 @@ Accessed at `/sessions/{org}/{project}/{agent}/{name}`. Header shows project tag
 ## Extras
 
 - **Terminal** — browser terminals per project/session (`/api/terminal/*` + `/api/terminal/{id}/ws`)
-- **Port forwards & tunnels** — scan, create, test and proxy local/remote ports; `/p/{key}/{port}/...` serves signed reverse-proxy links
 - **Skills** — install/uninstall official skills, register third-party skills, per-node install status
 - **Debug** — process list, log browsing and tailing (`/api/debug/*`)
 - **Changelog** — public page at `/changelog`, gated by its own `[changelog] password`
@@ -413,15 +412,13 @@ Base URL: `http://host:3030`. All routes require auth unless listed as public (s
 | GET | `/api/health` | Health check |
 | POST | `/api/ws-ticket` | Mint a one-time WebSocket ticket |
 
-### Uploads / Terminals / Forwards / Tunnels / Debug
+### Uploads / Terminals / Debug
 
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/api/uploads` | File upload (`?project_key=` forwards to remote hosts via SSH) |
 | GET | `/api/uploads/preview` | Preview an uploaded file |
 | GET/POST/DELETE | `/api/terminal/*` | Terminal CRUD + input/resize/command |
-| GET/POST/DELETE | `/api/forwards/*` | Port forward CRUD + scan + test + proxy-link |
-| GET/POST/DELETE | `/api/tunnels/*` | SSH tunnels |
 | GET | `/api/debug/*` | Process list, logs, session logs, tail |
 | GET | `/api/config/{key}` | Config router (merged endpoints) |
 
@@ -429,7 +426,7 @@ Base URL: `http://host:3030`. All routes require auth unless listed as public (s
 
 Session WS: `ws://host:3030/ws/{org}/{project}/{agent_id}`. Terminal WS: `/api/terminal/{id}/ws`.
 
-Browsers cannot set headers on WebSocket upgrades, so handshake auth uses one of: a real `Upgrade: websocket` handshake on the terminal/tunnel endpoints (per-endpoint credential check), or a one-time ticket minted via `POST /api/ws-ticket`.
+Browsers cannot set headers on WebSocket upgrades, so handshake auth uses one of: a real `Upgrade: websocket` handshake on the terminal endpoint (per-endpoint credential check), or a one-time ticket minted via `POST /api/ws-ticket`.
 
 ### Client → Server
 

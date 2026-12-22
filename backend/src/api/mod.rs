@@ -1,6 +1,6 @@
 use axum::{
     response::IntoResponse,
-    routing::{any, delete, get, post, put},
+    routing::{delete, get, post, put},
     middleware, Json, Router,
 };
 use std::sync::Arc;
@@ -14,19 +14,16 @@ mod commands;
 pub mod config;
 pub(crate) mod debug;
 mod files;
-mod forwards;
 mod health;
 mod logout;
 mod oauth_proxy;
 mod pending;
 mod projects;
-pub mod proxy;
 pub(crate) mod sessions;
 mod settings;
 mod skills;
 mod slash_commands;
 mod terminal;
-mod tunnels;
 pub(crate) mod uploads;
 
 pub fn create_router(state: Arc<AppState>) -> Router<()> {
@@ -102,22 +99,6 @@ pub fn create_router(state: Arc<AppState>) -> Router<()> {
         .merge(uploads::upload_route(state.clone()))
         .route("/api/debug/ps", get(debug::ps))
         .route("/api/debug/ps/kill", post(debug::kill_ps))
-        // Port forwarding routes — id contains '/' (session key), wildcard match
-        .route("/api/forwards", get(forwards::list_forwards).post(forwards::create_forward))
-        .route("/api/forwards/scan", post(forwards::scan))
-        .route("/api/forwards/test", post(forwards::test_forward))
-        .route("/api/forwards/{*id}", delete(forwards::delete_forward))
-        // millet-tunnel: user-side tunnel CLI connects here; token in query
-        // self-authenticates (exempted from Basic auth in auth middleware)
-        .route("/api/tunnels", get(tunnels::list_tunnels).post(tunnels::create_tunnel))
-        .route("/api/tunnels/connect", get(tunnels::connect_tunnel))
-        .route("/api/tunnels/{*id}", delete(tunnels::delete_tunnel))
-        // code-server style /p/ reverse proxy + signed-link minting (auth
-        // middleware validates ?_pwt for /p/ before falling back to Basic)
-        .route("/api/forwards/proxy-link", post(proxy::proxy_link))
-        .route("/p/{org}/{project}/{agent_name}/{session_name}/{port}", any(proxy::proxy_entry))
-        .route("/p/{org}/{project}/{agent_name}/{session_name}/{port}/", any(proxy::proxy_entry))
-        .route("/p/{org}/{project}/{agent_name}/{session_name}/{port}/{*rest}", any(proxy::proxy_entry))
         .route("/api/debug/logs", get(debug::list_logs))
         .route("/api/debug/session/{*session_uuid}", get(debug::read_session_log))
         .route("/api/debug/log/info", get(debug::get_log_info))
@@ -150,7 +131,7 @@ pub fn create_router(state: Arc<AppState>) -> Router<()> {
     let router = router.with_state(state.clone()).fallback(get(static_handler));
 
     // 错误响应保密改写：>=400 的 JSON body 统一过 sanitize_public_error，
-    // 终端/转发/上传等各处手写的错误文案不必逐点记得调用。
+    // 终端/上传等各处手写的错误文案不必逐点记得调用。
     if requires_auth {
         router
             .layer(middleware::from_fn(sanitize_error_response))

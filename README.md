@@ -96,11 +96,9 @@ Finishing a coding task usually involves actions "outside the conversation". Mil
 - Manage remote files over SFTP;
 - Run common Git operations;
 - Open a browser terminal;
-- Forward remote service ports;
-- Reach remote services through built-in tunnels;
 - Install and distribute official or third-party skill packages.
 
-Browser terminal and port forwarding are currently Alpha, and the skills module is still evolving. They are meant for trusted environments, not as a general remote-access solution to be exposed to the public internet.
+The browser terminal is currently Alpha, and the skills module is still evolving. They are meant for trusted environments, not as a general remote-access solution to be exposed to the public internet.
 
 ### 6. Self-hosted and integrable — data stays in your environment
 
@@ -127,7 +125,7 @@ We recommend using independent endpoints and credentials for the two lines, and 
 │  Rust + Axum backend                │
 │  Agent Adapters · Session Manager   │
 │  Project Manager · Terminal         │
-│  PortForward / Tunnel · Auth        │
+│  Auth                               │
 │  Skills / Notifications             │
 └──────────────┬──────────────────────┘
                │
@@ -365,7 +363,7 @@ Milletcode manages more than chat logs — it manages real projects, terminals a
 - **Don't expose the service port (9527 by default with the one-line installer) directly to the public internet.** Bind `127.0.0.1` only (`MILLETCODE_HOST=127.0.0.1` at install time) and put Nginx or Caddy with TLS in front, or restrict source IPs with a firewall.
 - **Keep human approval on by default.** Don't flip on `auto_approve` just to chase automation.
 - **Only attach hosts you own and trust.** A remote directory means the agent can execute commands on that host.
-- **Treat Alpha features with care.** The browser terminal exposes the target environment's shell to workbench users; port forwarding widens access to remote services.
+- **Treat Alpha features with care.** The browser terminal exposes the target environment's shell to workbench users.
 - **Guard your API keys, passwords and SSH private keys.** Combine least-privilege accounts, network segmentation and access control.
 
 ## Sponsor

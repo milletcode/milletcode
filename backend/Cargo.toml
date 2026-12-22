@@ -2,16 +2,10 @@
 name = "agent-console"
 version.workspace = true
 edition.workspace = true
-# 多 bin 下 `cargo run`（make dev/backend）默认跑服务端
-default-run = "agent-console"
 
 [[bin]]
 name = "agent-console"
 path = "src/main.rs"
-
-[[bin]]
-name = "millet-tunnel"
-path = "src/bin/millet-tunnel.rs"
 
 [dependencies]
 # HTTP server
@@ -19,10 +13,6 @@ axum = { version = "0.8", features = ["ws", "multipart"] }
 axum-extra = { version = "0.10", features = ["typed-header"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
-
-# /p/ reverse proxy upstream client (http1 one-shot, no pool)
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 
 # Embedded static files
 rust-embed = "8"
@@ -63,9 +53,6 @@ chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 anyhow = "1"
 
-# Sockets — strict bind (SO_REUSEADDR off) for port-forward occupancy checks
-socket2 = "0.5"
-
 # Concurrency
 parking_lot = "0.12"
 dashmap = "6"
@@ -85,9 +72,6 @@ nix = { version = "0.29", features = ["signal"] }
 
 # URL encoding (composite keys contain /)
 urlencoding = "2"
-
-# millet-tunnel CLI WebSocket client (server side uses axum ws)
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 
 # SSH remote execution
 russh = "0.48"

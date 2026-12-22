@@ -11,11 +11,9 @@ use crate::AppState;
 /// live on a parent domain (SSO cookies set for .example.com survive a plain
 /// host-only clear). Returns raw Set-Cookie values.
 ///
-/// Path attr variants: "/" and "/p" (the reverse-proxy token cookie is planted
-/// with Path=/p, and browsers only match a clear to the exact same path).
 /// Domain attr variants: host-only (no Domain attr) and, when `cookie_domain`
-/// is configured, the parent-domain form. All are emitted because the browser
-/// stores the variants independently and any may exist.
+/// is configured, the parent-domain form. Both are emitted because the browser
+/// stores the variants independently and either may exist.
 pub fn clear_cookie_values(cookie_header: Option<&str>, cookie_domain: Option<&str>) -> Vec<String> {
     let Some(cookies) = cookie_header else {
         return Vec::new();
@@ -32,12 +30,10 @@ pub fn clear_cookie_values(cookie_header: Option<&str>, cookie_domain: Option<&s
     let mut out = Vec::new();
     for name in names {
         out.push(format!("{name}=; Path=/; Max-Age=0"));
-        out.push(format!("{name}=; Path=/p; Max-Age=0"));
         if let Some(domain) = cookie_domain {
             let domain = domain.trim().trim_start_matches('.');
             if !domain.is_empty() {
                 out.push(format!("{name}=; Path=/; Max-Age=0; Domain={domain}"));
-                out.push(format!("{name}=; Path=/p; Max-Age=0; Domain={domain}"));
             }
         }
     }
@@ -109,30 +105,18 @@ mod tests {
     #[test]
     fn host_only_clear_without_domain() {
         let out = clear_cookie_values(Some("session=abc; other=x"), None);
-        assert_eq!(out.len(), 4);
+        assert_eq!(out.len(), 2);
         assert!(out.contains(&"session=; Path=/; Max-Age=0".to_string()));
-        assert!(out.contains(&"session=; Path=/p; Max-Age=0".to_string()));
         assert!(out.contains(&"other=; Path=/; Max-Age=0".to_string()));
-        assert!(out.contains(&"other=; Path=/p; Max-Age=0".to_string()));
         assert!(out.iter().all(|v| !v.contains("Domain")));
-    }
-
-    #[test]
-    fn proxy_path_cookie_cleared() {
-        // _pwt is planted with Path=/p — a Path=/ clear never matches it.
-        let out = clear_cookie_values(Some("_pwt=tok"), None);
-        assert!(out.contains(&"_pwt=; Path=/; Max-Age=0".to_string()));
-        assert!(out.contains(&"_pwt=; Path=/p; Max-Age=0".to_string()));
     }
 
     #[test]
     fn domain_variant_added_when_configured() {
         let out = clear_cookie_values(Some("_oauth2_proxy=tok"), Some("example.com"));
-        assert_eq!(out.len(), 4);
+        assert_eq!(out.len(), 2);
         assert!(out.contains(&"_oauth2_proxy=; Path=/; Max-Age=0".to_string()));
-        assert!(out.contains(&"_oauth2_proxy=; Path=/p; Max-Age=0".to_string()));
         assert!(out.contains(&"_oauth2_proxy=; Path=/; Max-Age=0; Domain=example.com".to_string()));
-        assert!(out.contains(&"_oauth2_proxy=; Path=/p; Max-Age=0; Domain=example.com".to_string()));
     }
 
     #[test]
@@ -145,19 +129,13 @@ mod tests {
     #[test]
     fn duplicate_names_cleared_once() {
         let out = clear_cookie_values(Some("a=1; a=2"), None);
-        assert_eq!(
-            out,
-            vec![
-                "a=; Path=/; Max-Age=0".to_string(),
-                "a=; Path=/p; Max-Age=0".to_string(),
-            ]
-        );
+        assert_eq!(out, vec!["a=; Path=/; Max-Age=0".to_string()]);
     }
 
     #[test]
     fn empty_domain_config_ignored() {
         let out = clear_cookie_values(Some("a=1"), Some("  "));
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 1);
         assert!(out.iter().all(|v| !v.contains("Domain")));
     }
 }
