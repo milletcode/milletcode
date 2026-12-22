@@ -2,12 +2,12 @@
 
 Milletcode® multi-agent scheduling platform — every step forward, written down here. The Chinese edition lives in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
-## Unreleased
+## v0.15.0
 
-- **Port forwarding (alpha) removed**: this experimental feature has been retired — the port forwarding button in the message box and the "Port Open Mode" setting are gone. To reach a remote service port from your machine, use SSH's built-in forwarding (`ssh -L`)
-- **More project home types**: besides mobile, a directory can now be marked for desktop, game or math projects, and creating a project there offers a matching recommended stack (macOS, cross-platform desktop, major game engines, math typesetting libraries) — plus a Free type with no preset stack
-- **Version query API**: `GET /api/version` reports the running version number and edition (Community / Enterprise), handy for scripts and ops checks; it requires a logged-in session, or the changelog password as a bearer token
-- **Health check no longer exposes the version**: `/api/health` now returns only the running status, so an instance's version can't be probed without logging in
+- **Port forwarding (alpha) removed**: the port forwarding button in the message box and the "Port Open Mode" setting are gone. To reach a remote service from your machine, use SSH's built-in port forwarding.
+- **More project home types**: besides mobile, a directory can now be marked for desktop, game or math projects, and creating a project there offers matching options (macOS, cross-platform desktop, major game engines, math typesetting libraries) — plus a Free type with no preset stack.
+- **Version query API**: a new API reports the running version number, so you can confirm which version is deployed.
+- **Health check returns status only**: it no longer includes the version number, so an instance's version can't be probed without logging in.
 
 ## v0.12.3
 
